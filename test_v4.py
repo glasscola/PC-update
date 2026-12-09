@@ -13,7 +13,7 @@ import delivery
 import update_policy as policy
 from core import CommandResult, Store, Winget, notification_delta, active_snoozes, notify_token
 from delivery import IntegrityError
-from test_core import PACKAGE, RECIPE_TEXT, install_response, table
+from test_core import PACKAGE, RECIPE_TEXT, table
 
 
 def http_error(status, retry_after=None):

@@ -443,7 +443,8 @@ class Application(tk.Tk):
         return default
 
     def focused_packages(self, title):
-        focused = self.update_tree.selection() if getattr(self, "update_tree", None) else ()
+        tree = getattr(self, "update_tree", None)
+        focused = tree.selection() if tree is not None and self.current_page == "updates" and tree.winfo_exists() else ()
         rows = {row_key(p): p for p in self.scan_state.get("updates", [])}
         packages = [rows[k] for k in focused if k in rows]
         if not packages:
@@ -557,6 +558,8 @@ class Application(tk.Tk):
             self.review_install()
         def act(handler):
             dialog.destroy()
+            if self.current_page != "updates" or not self.update_tree.winfo_exists():
+                self.show_page("updates")
             if self.update_tree.exists(key):
                 self.update_tree.selection_set(key)
                 handler()
@@ -1331,11 +1334,6 @@ class Application(tk.Tk):
     def maybe_notify(self):
         if not self.settings["notifications"]:
             return
-        if self.settings.get("defer_while_busy", True) and user_busy():
-            # A game, full-screen video or presentation is in front. Ask again later, once.
-            if not self.notify_retry:
-                self.notify_retry = self.after(5 * 60 * 1000, self.retry_notify)
-            return
         fresh, tokens = [], self.settings["notified"]
         if not self.scan_state.get("software_error"):
             fresh, tokens = notification_delta(self.scan_state.get("updates", []), self.settings)
@@ -1349,6 +1347,11 @@ class Application(tk.Tk):
             driver_tokens = (self.settings["driver_notified"] + [t for t in current if t not in seen])[-500:]
         if fresh or drivers:
             if not (self.tray and self.tray.available):
+                return
+            if self.settings.get("defer_while_busy", True) and user_busy():
+                # A game, full-screen video or presentation is in front. Ask again later, once.
+                if not self.notify_retry:
+                    self.notify_retry = self.after(5 * 60 * 1000, self.retry_notify)
                 return
             names = ", ".join(p["name"] for p in (fresh + drivers)[:3])
             self.announced = {"apps": [row_key(p) for p in fresh], "drivers": bool(drivers)}

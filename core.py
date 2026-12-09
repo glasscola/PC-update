@@ -23,7 +23,7 @@ import insight
 import support
 import update_policy as policy
 from datetime import datetime
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 
 from version import VERSION
 APP_NAME = "PC Update Manager"
@@ -802,6 +802,8 @@ class Winget:
         except delivery.IntegrityError as exc:
             category, reason = "무결성", str(exc)
             self.block_file(package, recipe)
+        except delivery.NetworkError as exc:
+            category, reason = "전송", str(exc)
         except delivery.TransientError as exc:
             category, reason = "전송", str(exc)
             if exc.waits:

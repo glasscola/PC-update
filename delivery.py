@@ -8,7 +8,7 @@ from pathlib import Path
 import re
 import time
 from time import monotonic
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 from version import VERSION
@@ -35,6 +35,10 @@ class HTTPStatusError(DeliveryError):
 
 class TransientError(HTTPStatusError):
     """429·502·503·504: the same address may work after waiting."""
+
+
+class NetworkError(DeliveryError):
+    """No answer from the server at all: connection, DNS or timeout. Not an address problem."""
 
 
 TRANSIENT_STATUS = frozenset({429, 502, 503, 504})
@@ -105,6 +109,10 @@ def open_release(url, hosts=None, headers=None):
         exc.close()
         error = TransientError if exc.code in TRANSIENT_STATUS else HTTPStatusError
         raise error(exc.code, host, retry_after) from None
+    except (URLError, TimeoutError, ConnectionError) as exc:
+        host = urlsplit(url).hostname or "배포 서버"
+        reason = getattr(exc, "reason", exc)
+        raise NetworkError(f"{host}에 연결하지 못했습니다({reason}). 인터넷 연결이나 방화벽을 확인하세요.") from None
 
 
 def looks_like_page(response, first):
@@ -164,6 +172,8 @@ def read_chunk(response):
         return response.read(1024 * 1024)
     except HTTPException as exc:
         raise DeliveryError("설치 파일 전송이 중간에 끊겼습니다.") from exc
+    except (TimeoutError, ConnectionError) as exc:
+        raise NetworkError("설치 파일을 받는 중 연결이 끊기거나 응답이 멈췄습니다.") from exc
 
 
 class WinSCPPage(HTMLParser):

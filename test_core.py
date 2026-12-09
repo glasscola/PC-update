@@ -1,6 +1,5 @@
 """Regression checks. All install commands use fakes; no real updates run."""
 import json
-import os
 from pathlib import Path
 import tempfile
 import threading
@@ -10,7 +9,7 @@ from delivery import IntegrityError
 
 from core import (Store, Winget, BackendError, CommandResult, parse_table, display_width,
                   notification_delta, official_links, export_diagnostics, redact, NO_UPDATE,
-                  atomic_json, demo_scan)
+                  demo_scan)
 
 
 def table(rows, korean=True, installed=False):

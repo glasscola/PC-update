@@ -1,6 +1,5 @@
 """Write version_info.txt for PyInstaller from version.py. Prints the version."""
 from pathlib import Path
-import re
 
 from version import MAJOR, VERSION
 
