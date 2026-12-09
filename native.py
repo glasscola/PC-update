@@ -46,6 +46,8 @@ def bind(dll, name, result, args):
 
 
 bind(k, "CreateMutexW", W.HANDLE, [C.c_void_p, W.BOOL, W.LPCWSTR])
+bind(k, "OpenMutexW", W.HANDLE, [W.DWORD, W.BOOL, W.LPCWSTR])
+bind(k, "ReleaseMutex", W.BOOL, [W.HANDLE])
 bind(k, "CreateEventW", W.HANDLE, [C.c_void_p, W.BOOL, W.BOOL, W.LPCWSTR])
 bind(k, "SetEvent", W.BOOL, [W.HANDLE])
 bind(k, "WaitForSingleObject", W.DWORD, [W.HANDLE, W.DWORD])
@@ -74,8 +76,21 @@ bind(u, "RegisterWindowMessageW", W.UINT, [W.LPCWSTR])
 bind(s, "Shell_NotifyIconW", W.BOOL, [W.DWORD, C.POINTER(NID)])
 
 
+def msi_busy():
+    handle = k.OpenMutexW(0x00100001, False, r"Global\_MSIExecute")
+    if not handle:
+        return False
+    try:
+        wait = k.WaitForSingleObject(handle, 0)
+        if wait in (0, 0x80):
+            k.ReleaseMutex(handle)
+        return wait == 0x102
+    finally:
+        k.CloseHandle(handle)
+
+
 class SingleInstance:
-    def __init__(self):
+    def __init__(self, version=None):
         self.mutex = k.CreateMutexW(None, False, MUTEX_NAME)
         if not self.mutex:
             raise C.WinError(C.get_last_error())
@@ -84,6 +99,16 @@ class SingleInstance:
         if not self.event:
             k.CloseHandle(self.mutex)
             raise C.WinError(C.get_last_error())
+        self.version_mutex = None
+        self.same_version = False
+        if version:
+            if self.existing:
+                marker = k.OpenMutexW(0x00100000, False, MUTEX_NAME + "-" + version)
+                self.same_version = bool(marker)
+                if marker:
+                    k.CloseHandle(marker)
+            else:
+                self.version_mutex = k.CreateMutexW(None, False, MUTEX_NAME + "-" + version)
         if self.existing:
             k.SetEvent(self.event)
 
@@ -91,6 +116,8 @@ class SingleInstance:
         return k.WaitForSingleObject(self.event, 0) == 0
 
     def close(self):
+        if self.version_mutex:
+            k.CloseHandle(self.version_mutex)
         k.CloseHandle(self.event)
         k.CloseHandle(self.mutex)
 

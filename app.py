@@ -1,8 +1,9 @@
 """Windows desktop application. Run with --demo for a mutation-free preview."""
 from __future__ import annotations
 import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import ctypes
-from datetime import datetime
+from datetime import datetime, timedelta
 import json
 import os
 from pathlib import Path
@@ -16,9 +17,12 @@ import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
 import webbrowser
 
-from core import (APP_NAME, VERSION, Store, Winget, inventory, official_links, notification_delta,
+from core import (APP_NAME, VERSION, Store, Winget, inventory, official_links, notification_delta, install_readiness, row_key,
+                  notify_token, skipped_version, snooze_until, active_snoozes,
                   now, demo_scan, diagnostic_files, export_diagnostics, BackendError,
-                  record_failure, failure_text)
+                  record_failure, failure_text, default_data_root, same_version)
+from support import program_purpose, program_support, same_product_name, storage_support
+from windows_updates import scan_driver_updates, install_driver_update, verify_driver_update
 
 BG = "#f4f6fa"
 WHITE = "#ffffff"
@@ -49,7 +53,8 @@ class Application(tk.Tk):
         self.store, self.instance, self.demo = store, instance, demo
         self.settings = store.settings()
         self.scan_state = demo_scan() if demo else store.read("scan", {}) or {}
-        self.winget = Winget(store)
+        self.winget = Winget(store, readiness=install_readiness)
+        self.winget.progress = lambda text: self.events.put(("progress", text))
         self.events = queue.Queue()
         self.busy = False
         self.installing = False
@@ -57,6 +62,7 @@ class Application(tk.Tk):
         self.selected = set()
         self.results = {}
         self.current_page = "updates"
+        self.hardware_tab = 0
         self.next_scan = time.monotonic() + 30
         self.shutdown = False
         self.tray = None
@@ -66,7 +72,7 @@ class Application(tk.Tk):
         self.icon_images = {}
         self.row_images = {}
         self.program_icon_items = {}
-        self.title(APP_NAME + (" · 미리보기" if demo else ""))
+        self.title(f"{APP_NAME} {VERSION}" + (" · 미리보기" if demo else ""))
         self.geometry("1220x810")
         self.minsize(1040, 700)
         self.configure(bg=BG)
@@ -294,11 +300,14 @@ class Application(tk.Tk):
             self.banner("업데이트 검사 실패 · 이전 목록은 참고용입니다. 설치하려면 다시 검사하세요.\n" + error[:260], True)
         elif self.demo:
             self.banner("미리보기 데이터입니다. 체크박스와 화면을 살펴볼 수 있으며 실제 설치는 실행되지 않습니다.")
+        elif self.scan_state.get("software_issues"):
+            issues = self.scan_state["software_issues"]
+            self.banner(f"일부 후보 {len(issues)}건 검증 보류 · {issues[0][:190]}", True)
         cards = tk.Frame(self.content, bg=BG)
         cards.pack(fill="x", pady=(0, 15))
         updates = self.scan_state.get("updates", [])
         ignored = {x.casefold() for x in self.settings["ignored"]}
-        for title, value, note in [("업데이트 후보", str(len(updates)), "WinGet 지원 프로그램"),
+        for title, value, note in [("업데이트 후보", str(len(updates)), "WinGet 및 제조사 제공 프로그램"),
                                    ("알림 · 설치 제외", str(sum(p["id"].casefold() in ignored for p in updates)), "제외 설정은 이 앱에 적용"),
                                    ("마지막 정상 검사", friendly_time(self.scan_state.get("software_time")), "최신 여부는 검사 시점 기준")]:
             card = tk.Frame(cards, bg=WHITE, padx=16, pady=13)
@@ -309,14 +318,19 @@ class Application(tk.Tk):
         tools = tk.Frame(self.content, bg=BG)
         tools.pack(fill="x", pady=(0, 9))
         for title, command in [("전체 선택", lambda: self.select_all(True)), ("선택 해제", lambda: self.select_all(False)),
-                               ("선택 행 제외 / 해제", self.toggle_ignored), ("변경 내용 · 출처", self.show_details)]:
+                               ("선택 행 제외 / 해제", self.toggle_ignored), ("이번 버전 건너뛰기", self.toggle_skip),
+                               ("나중에 알림", self.snooze_selected), ("변경 내용 · 출처", self.show_details)]:
             ttk.Button(tools, text=title, command=command).pack(side="left", padx=(0, 6))
         self.update_tree = self.program_tree(self.content, ["현재 버전", "업데이트 버전", "상태"], [135, 140, 165], checkbox=True)
         for p in updates:
             is_ignored = p["id"].casefold() in ignored
-            status = self.results.get(p["id"], "제외됨" if is_ignored else "설치 가능")
-            self.update_tree.insert("", "end", iid=p["id"], text=p["name"],
-                                    image=self.program_image(p["name"], p["id"], p["id"] in self.selected),
+            default_status = "제조사 방식 필요" if p["id"].casefold() == "anaconda.miniconda3" else "후보 발견"
+            key = row_key(p)
+            if not is_ignored:
+                default_status = self.offer_status(p, default_status)
+            status = self.results.get(key, "제외됨" if is_ignored else default_status)
+            self.update_tree.insert("", "end", iid=key, text=p["name"],
+                                    image=self.program_image(p["name"], key, key in self.selected),
                                     values=(p["current"], p["latest"], status), tags=("ignored",) if is_ignored else ())
         self.update_tree.bind("<Button-1>", self.toggle_click)
         self.update_tree.bind("<space>", self.toggle_focused)
@@ -341,10 +355,10 @@ class Application(tk.Tk):
     def refresh_selection(self):
         if self.current_page != "updates":
             return
-        rows = {p["id"]: p for p in self.scan_state.get("updates", [])}
+        rows = {row_key(p): p for p in self.scan_state.get("updates", [])}
         ignored = {x.casefold() for x in self.settings["ignored"]}
         self.selected &= set(rows)
-        self.selected = {x for x in self.selected if x.casefold() not in ignored}
+        self.selected = {x for x in self.selected if rows[x]["id"].casefold() not in ignored}
         for iid in self.update_tree.get_children():
             package = rows[iid]
             self.update_tree.item(iid, image=self.program_image(package["name"], iid, iid in self.selected))
@@ -372,8 +386,12 @@ class Application(tk.Tk):
             self.toggle_id(iid)
         return "break"
 
+    def package_id(self, key):
+        package = next((p for p in self.scan_state.get("updates", []) if row_key(p) == key), None)
+        return package["id"] if package else key
+
     def toggle_id(self, iid):
-        if self.installing or iid.casefold() in {x.casefold() for x in self.settings["ignored"]}:
+        if self.installing or self.package_id(iid).casefold() in {x.casefold() for x in self.settings["ignored"]}:
             return
         if iid in self.selected:
             self.selected.remove(iid)
@@ -385,7 +403,9 @@ class Application(tk.Tk):
         if self.installing:
             return
         ignored = {x.casefold() for x in self.settings["ignored"]}
-        self.selected = {p["id"] for p in self.scan_state.get("updates", []) if p["id"].casefold() not in ignored} if enabled else set()
+        self.selected = {row_key(p) for p in self.scan_state.get("updates", [])
+                         if p["id"].casefold() not in ignored and not skipped_version(p, self.settings)
+                         and not p.get("reappeared")} if enabled else set()
         self.refresh_selection()
 
     def toggle_ignored(self):
@@ -396,22 +416,94 @@ class Application(tk.Tk):
             messagebox.showinfo("제외 설정", "프로그램 이름을 눌러 행을 선택한 뒤 사용하세요.", parent=self)
             return
         ignored = {x.casefold() for x in self.settings["ignored"]}
-        remove = all(i.casefold() in ignored for i in focused)
+        remove = all(self.package_id(i).casefold() in ignored for i in focused)
         for iid in focused:
+            package_id = self.package_id(iid).casefold()
             if remove:
-                ignored.discard(iid.casefold())
+                ignored.discard(package_id)
             else:
-                ignored.add(iid.casefold())
-                self.selected.discard(iid)
+                ignored.add(package_id)
+                self.selected = {k for k in self.selected if self.package_id(k).casefold() != package_id}
         self.settings = self.store.update_settings(ignored=sorted(ignored))
         self.show_page("updates")
+
+    def offer_status(self, package, default):
+        if skipped_version(package, self.settings):
+            return "이번 버전 건너뜀"
+        if package.get("reappeared"):
+            return "설치 후 다시 표시됨"
+        until = snooze_until(package, self.settings)
+        if until and until > datetime.now():
+            return "알림 미룸 · " + until.strftime("%m/%d %H:%M") + "까지"
+        return default
+
+    def focused_packages(self, title):
+        focused = self.update_tree.selection() if getattr(self, "update_tree", None) else ()
+        rows = {row_key(p): p for p in self.scan_state.get("updates", [])}
+        packages = [rows[k] for k in focused if k in rows]
+        if not packages:
+            messagebox.showinfo(title, "프로그램 이름을 눌러 행을 선택한 뒤 사용하세요.", parent=self)
+        return packages
+
+    def toggle_skip(self):
+        if self.installing:
+            return
+        packages = self.focused_packages("이번 버전 건너뛰기")
+        if not packages:
+            return
+        skipped = dict(self.settings["skipped"])
+        undo = all(skipped_version(p, self.settings) for p in packages)
+        for package in packages:
+            key = row_key(package).casefold()
+            if undo:
+                skipped.pop(key, None)
+            else:
+                # Only this version is skipped; the next version is offered and announced again.
+                skipped[key] = package["latest"]
+                self.selected.discard(row_key(package))
+        self.settings = self.store.update_settings(skipped=skipped)
+        self.show_page("updates")
+
+    def snooze_selected(self):
+        if self.installing:
+            return
+        packages = self.focused_packages("나중에 알림")
+        if not packages:
+            return
+        dialog = tk.Toplevel(self)
+        dialog.title("나중에 알림")
+        dialog.configure(bg=BG)
+        dialog.transient(self)
+        dialog.grab_set()
+        names = ", ".join(p["name"] for p in packages[:3]) + (" 외" if len(packages) > 3 else "")
+        self.label(dialog, f"{names}\n언제 다시 알릴까요? 정한 시각에 한 번만 알립니다.", padx=20, pady=16,
+                   wraplength=420, justify="left").pack(fill="x")
+        buttons = tk.Frame(dialog, bg=BG)
+        buttons.pack(fill="x", padx=20, pady=(0, 16))
+        tomorrow = (datetime.now() + timedelta(days=1)).replace(hour=9, minute=0, second=0, microsecond=0)
+        choices = [("1시간 뒤", datetime.now() + timedelta(hours=1)), ("4시간 뒤", datetime.now() + timedelta(hours=4)),
+                   ("내일 오전 9시", tomorrow)]
+        def choose(until):
+            snoozed = active_snoozes(self.settings)
+            notified = list(self.settings["notified"])
+            for package in packages:
+                token = notify_token(package)
+                snoozed[token] = until.replace(microsecond=0).isoformat()
+                if token not in notified:
+                    notified.append(token)
+            self.settings = self.store.update_settings(snoozed=snoozed, notified=notified)
+            dialog.destroy()
+            self.show_page("updates")
+        for text, until in choices:
+            ttk.Button(buttons, text=text, command=lambda u=until: choose(u)).pack(side="left", padx=(0, 6))
+        ttk.Button(buttons, text="취소", command=dialog.destroy).pack(side="right")
 
     def show_details(self):
         selection = self.update_tree.selection()
         if not selection:
             messagebox.showinfo("상세 정보", "프로그램 이름을 눌러 행을 선택하세요.", parent=self)
             return
-        package = next((p for p in self.scan_state.get("updates", []) if p["id"] == selection[0]), None)
+        package = next((p for p in self.scan_state.get("updates", []) if row_key(p) == selection[0]), None)
         if not package:
             return
         dialog = tk.Toplevel(self)
@@ -419,18 +511,24 @@ class Application(tk.Tk):
         dialog.geometry("850x650")
         dialog.configure(bg=BG)
         self.label(dialog, f"{package['name']}   {package['current']} → {package['latest']}", font=("Malgun Gothic", 14, "bold"), padx=20, pady=18).pack(fill="x")
-        self.label(dialog, "WinGet 배포 정보입니다. 변경 내용이 제공되지 않은 경우 확인할 수 없습니다.", muted=True, padx=20).pack(fill="x")
+        self.label(dialog, f"배포 경로  {package['source']}", muted=True, padx=20).pack(fill="x")
+        if package.get("reappear_reason"):
+            self.label(dialog, f"설치 후 다시 표시됨 · {friendly_time(package.get('reappeared'))} 설치 성공 기록\n{package['reappear_reason']}",
+                       padx=20, pady=6, wraplength=800, justify="left").pack(fill="x")
         text = self.textbox(dialog)
         text.insert("end", "공식 배포 정보 조회 중…")
         def worker():
             try:
                 output = "미리보기에서는 배포 정보를 조회하지 않습니다." if self.demo else self.winget.details(package)
-                self.details_cache[package["id"]] = output
+                self.details_cache[row_key(package)] = output
             except Exception as exc:
                 output = "상세 정보 조회 실패\n" + str(exc)
             self.events.put(("details", (text, output)))
         threading.Thread(target=worker, daemon=True).start()
         ttk.Button(dialog, text="선택한 HTTPS 주소 열기", command=lambda: self.open_selected_url(text)).pack(pady=10)
+        _, label, url = program_support(package["name"])
+        if url:
+            ttk.Button(dialog, text=label, command=lambda: webbrowser.open(url)).pack(pady=(0, 10))
 
     def open_selected_url(self, text):
         import re
@@ -452,8 +550,13 @@ class Application(tk.Tk):
         if age > 86400:
             messagebox.showinfo("재검사 필요", "검사 기록이 오래됐습니다. 지금 검사한 뒤 다시 선택하세요.", parent=self)
             return
-        packages = [dict(p) for p in self.scan_state.get("updates", []) if p["id"] in self.selected]
+        packages = [dict(p) for p in self.scan_state.get("updates", []) if row_key(p) in self.selected]
         if not packages:
+            return
+        if not self.demo and not self.scan_state.get("publisher_scan") and any(
+                p["id"].casefold() == "realix.hwinfo" for p in packages):
+            self.start_scan()
+            self.status_var.set("HWiNFO 공식 배포 버전을 확인합니다. 검사 후 표시된 버전을 선택하세요.")
             return
         dialog = tk.Toplevel(self)
         self.review_dialog = dialog
@@ -476,9 +579,11 @@ class Application(tk.Tk):
         text.configure(yscrollcommand=scrollbar.set)
         scrollbar.pack(side="right", fill="y")
         text.pack(fill="both", expand=True)
-        text.insert("end", "\n".join(f"• {p['name']}\n   {p['current']} → {p['latest']}\n   {p['id']} / winget\n" for p in packages))
+        text.insert("end", "\n".join(f"• {p['name']}\n   {p['current']} → {p['latest']}\n   {p['id']} / {p['source']}"
+                                     + (f"\n   같은 ID의 설치본 {p['shared_id']}개 중 이 설치본만 대상으로 확인합니다." if p.get("shared_id") else "")
+                                     + "\n" for p in packages))
         text.configure(state="disabled")
-        note = ("선택한 프로그램과 필요한 구성 요소를 WinGet으로 설치합니다. 설치창·관리자 권한 요청이 나타날 수 있습니다.\n"
+        note = ("설치 전에 선택한 파일의 다운로드와 무결성을 검사합니다. HWiNFO와 WinSCP는 제조사 공식 배포 경로도 확인합니다. 설치창·관리자 권한 요청이 나타날 수 있습니다.\n"
                 "작업을 저장하세요. 앱은 프로그램을 강제 종료하거나 자동 재부팅하지 않습니다.\n"
                 "라이선스·변경 내용은 업데이트 목록의 '변경 내용 · 출처'에서 확인하세요.")
         note_label = self.label(dialog, note, muted=True, padx=20, pady=10, wraplength=width-50, font=("Malgun Gothic", 9))
@@ -498,6 +603,7 @@ class Application(tk.Tk):
                              command=lambda: (dialog.destroy(), self.begin_install(packages)))
         install.pack(side="right")
         ttk.Button(buttons, text="취소", command=dialog.destroy).pack(side="right", padx=8)
+        ttk.Button(buttons, text="파일만 검증", command=lambda: (dialog.destroy(), self.begin_install(packages, verify_only=True))).pack(side="left")
         dialog.start_button, dialog.accept_variable = install, accepted
         def resize(event):
             if event.widget is dialog:
@@ -505,12 +611,12 @@ class Application(tk.Tk):
                 checkbox.configure(wraplength=max(400, event.width-65))
         dialog.bind("<Configure>", resize)
 
-    def begin_install(self, packages):
+    def begin_install(self, packages, *, verify_only=False):
         if self.busy or self.demo:
             return
         self.busy = self.installing = True
         self.stop_queue.clear()
-        self.results = {p["id"]: "대기 중" for p in packages}
+        self.results = {row_key(p): "대기 중" for p in packages}
         self.set_busy_ui(True)
         self.refresh_selection()
         def worker():
@@ -518,21 +624,29 @@ class Application(tk.Tk):
             for index, package in enumerate(packages):
                 if self.stop_queue.is_set():
                     break
-                self.events.put(("install_start", (package["id"], f"{index + 1}/{len(packages)} · {package['name']} 설치 중. 설치창 또는 권한 요청을 확인하세요.")))
+                status = f"{index + 1}/{len(packages)} · {package['name']} {package['latest']} · {package['source']}"
+                phase = " 파일 검증 중" if verify_only else " 파일 검증 · 통과 후 설치"
+                self.events.put(("install_start", (row_key(package), status + phase)))
                 try:
-                    record = self.winget.install(package)
+                    waiting = "" if verify_only else install_readiness()
+                    if waiting:
+                        record = {**package, "app_version": VERSION, "time": now(), "status": "다른 설치 대기",
+                                  "message": waiting, "after": "", "code": None}
+                        self.store.history(record)
+                    else:
+                        record = self.winget.install(package, verify_only=verify_only)
                 except Exception as exc:
                     self.store.log.exception("Install queue error")
                     record = {**package, "time": now(), "status": "실패", "message": str(exc), "after": "", "code": None}
                     self.store.history(record)
                 records.append(record)
                 self.events.put(("install_result", record))
-                if record["status"] in ("재부팅 필요", "재부팅 후 확인 필요"):
+                if record["status"] in ("재부팅 필요", "재부팅 후 확인 필요", "다른 설치 대기"):
                     self.stop_queue.set()
-            done = {r["id"] for r in records}
+            done = {row_key(r) for r in records}
             for package in packages:
-                if package["id"] not in done:
-                    self.events.put(("install_skipped", package["id"]))
+                if row_key(package) not in done:
+                    self.events.put(("install_skipped", row_key(package)))
             self.events.put(("install_done", records))
         threading.Thread(target=worker, daemon=True, name="install-queue").start()
 
@@ -547,15 +661,25 @@ class Application(tk.Tk):
             self.banner("PC 정보 조회 실패 · 이전 정보가 표시될 수 있습니다.\n" + self.scan_state["inventory_error"][:240], True)
         elif inv.get("warnings"):
             self.banner("일부 PC 정보를 읽지 못했습니다: " + " / ".join(inv["warnings"])[:300], True)
-        self.label(self.content, "BIOS와 드라이버의 최신 여부는 공식 도구에서 확인합니다. 검색 숫자로 판정하거나 자동 설치하지 않습니다.", muted=True, wraplength=880).pack(anchor="w", pady=(0, 10))
         notebook = ttk.Notebook(self.content)
         notebook.pack(fill="both", expand=True)
+        windows = tk.Frame(notebook, bg=BG)
         spec = tk.Frame(notebook, bg=WHITE, padx=18, pady=15)
         drivers = tk.Frame(notebook, bg=BG)
+        devices = tk.Frame(notebook, bg=BG)
         support = tk.Frame(notebook, bg=BG)
+        notebook.add(windows, text="적용 가능한 업데이트")
         notebook.add(spec, text="PC 사양")
         notebook.add(drivers, text="설치된 드라이버")
+        notebook.add(devices, text="전체 장치")
         notebook.add(support, text="공식 업데이트 도구")
+        self.windows_update_panel(windows)
+        notebook.select(self.hardware_tab)
+        def remember_tab(event):
+            selected = event.widget.select()
+            if selected:
+                self.hardware_tab = event.widget.index(selected)
+        notebook.bind("<<NotebookTabChanged>>", remember_tab)
         text = tk.Text(spec, bg=WHITE, fg=INK, relief="flat", font=("Malgun Gothic", 11), wrap="word")
         text.pack(fill="both", expand=True)
         comp = inv.get("computer") or {}
@@ -565,16 +689,21 @@ class Application(tk.Tk):
         for key, title, fields in [("os", "Windows", ["Caption", "Version", "OSArchitecture"]),
                                     ("cpu", "CPU", ["Name"]), ("board", "메인보드", ["Manufacturer", "Product", "Version"]),
                                     ("bios", "BIOS", ["Manufacturer", "SMBIOSBIOSVersion"]),
-                                    ("gpus", "그래픽카드", ["Name", "DriverVersion"]), ("disks", "저장장치", ["Model", "InterfaceType"])]:
+                                    ("gpus", "그래픽카드", ["Name", "DriverVersion"]),
+                                    ("disks", "물리 저장장치", ["Index", "Model", "InterfaceType", "FirmwareRevision"]),
+                                    ("physicalDisks", "HDD / SSD 상세", ["FriendlyName", "MediaType", "BusType", "FirmwareVersion"])]:
             for item in inv.get(key, []):
-                lines.append(title + "\n" + "  ".join(str(item.get(f) or "") for f in fields))
+                lines.append(title + "\n" + "  ".join(str(item[f]) if item.get(f) is not None else "" for f in fields))
         text.insert("end", "\n\n".join(lines))
         text.configure(state="disabled")
         tree = self.tree(drivers, ["장치", "제조사", "현재 버전", "클래스", "INF"], [290, 140, 160, 100, 130])
         for driver in inv.get("drivers", []):
             tree.insert("", "end", values=tuple(driver.get(key) or "" for key in ["DeviceName", "DriverProviderName", "DriverVersion", "DeviceClass", "InfName"]))
         tree.bind("<Double-1>", lambda e: self.driver_detail(tree, inv))
-        links = official_links(inv)
+        all_devices = self.tree(devices, ["장치", "종류", "상태", "장치 인스턴스 ID"], [275, 145, 100, 290])
+        for item in inv.get("devices", []):
+            all_devices.insert("", "end", values=tuple(item.get(k) or "" for k in ("FriendlyName", "Class", "Status", "InstanceId")))
+        links = official_links(inv) + list(storage_support(inv.get("disks", [])))
         linktree = self.tree(support, ["장치 / 모델", "현재 정보", "공식 도구"], [330, 230, 270])
         for index, item in enumerate(links):
             linktree.insert("", "end", iid=str(index), values=(item["device"], item["current"], item["title"]))
@@ -587,7 +716,106 @@ class Application(tk.Tk):
         row.pack(side="bottom", fill="x", pady=12, before=linktree.master)
         ttk.Button(row, text="선택한 공식 페이지 열기", command=open_link).pack(side="left")
         ttk.Button(row, text="Windows Update 열기", command=lambda: os.startfile("ms-settings:windowsupdate")).pack(side="left", padx=8)
-        self.label(support, "노트북·완제품은 PC 제조사 드라이버를 우선 확인하세요. BIOS는 모델과 보드 리비전 확인이 필요합니다.", muted=True, wraplength=870).pack(side="bottom", anchor="w", pady=(0, 10), before=linktree.master)
+        self.label(support, "공식 도구에서 버전과 지원 모델을 확인하세요. 변경한 뒤 전체 검사를 실행하면 현재 버전을 다시 읽습니다.", muted=True, wraplength=870).pack(side="bottom", anchor="w", pady=(0, 10), before=linktree.master)
+
+    def windows_update_panel(self, parent):
+        rows = self.scan_state.get("driver_updates", [])
+        error = self.scan_state.get("driver_error")
+        stamp = friendly_time(self.scan_state.get("driver_time"))
+        text = f"Windows Update 확인 시각  {stamp}  ·  호환 후보 {len(rows)}개"
+        if error:
+            text = "Windows Update 확인 불가 · " + error[:400]
+        self.label(parent, text, muted=True, wraplength=850).pack(fill="x", pady=8)
+        tree = self.tree(parent, ["업데이트", "대상 버전", "장치 ID / 종류", "제공 조건"], [360, 125, 230, 135])
+        for index, item in enumerate(rows):
+            tree.insert("", "end", iid=str(index), values=(item["name"], item["latest"] or "카탈로그 참고",
+                        item["hardware"] or item["class"], "선택적" if item["optional"] else "제공됨"))
+        detail = tk.StringVar(value="Ctrl 또는 Shift로 항목을 여러 개 선택할 수 있습니다.")
+        tree.bind("<<TreeviewSelect>>", lambda e: detail.set(
+            str(rows[int(tree.selection()[0])].get("description") or rows[int(tree.selection()[0])]["name"])[:550]
+            if tree.selection() else "업데이트 항목을 선택하세요."))
+        footer = tk.Frame(parent, bg=BG)
+        footer.pack(side="bottom", fill="x", pady=8, before=tree.master)
+        self.label(footer, "", textvariable=detail, muted=True, wraplength=835).pack(fill="x", pady=8)
+        ttk.Button(footer, text="선택한 Windows 업데이트 적용",
+                   command=lambda: self.begin_driver_install([rows[int(i)] for i in tree.selection()]),
+                   state="disabled" if self.demo or self.busy or error or not rows else "normal").pack(side="left")
+        ttk.Button(footer, text="Windows 선택적 업데이트 열기",
+                   command=lambda: os.startfile("ms-settings:windowsupdate-optionalupdates")).pack(side="left", padx=8)
+        if self.installing:
+            ttk.Button(footer, text="남은 설치 중단", command=self.stop_remaining).pack(side="right")
+
+    def begin_driver_install(self, items):
+        if not items or self.busy or self.demo:
+            return
+        titles = "\n".join("• " + item["name"] for item in items[:10])
+        if len(items) > 10:
+            titles += f"\n외 {len(items) - 10}개"
+        if not messagebox.askokcancel("Windows 업데이트 적용", titles +
+                "\n\n선택한 장치 업데이트를 Windows Update로 적용합니다. BIOS·펌웨어가 포함되면 "
+                "먼저 백업하고 전원을 연결하세요. Windows 도구에서 별도 확인이 필요할 수 있습니다.", parent=self):
+            return
+        self.busy = self.installing = True
+        self.stop_queue.clear()
+        self.set_busy_ui(True)
+        self.show_page("hardware")
+
+        def worker():
+            records = []
+            try:
+                for item in items:
+                    if self.stop_queue.is_set():
+                        break
+                    record = {**item, "time": now(), "source": "Windows Update", "status": "설치 중",
+                              "current": "", "after": "", "code": None, "message": ""}
+                    self.store.write("active-install", record)
+                    self.events.put(("status", f"{item['name']} · Windows Update 작업 중"))
+                    try:
+                        result = install_driver_update(item)
+                        state = result["state"]
+                        if result.get("code") is not None:
+                            record["code"] = f"0x{int(result['code']) & 0xffffffff:08X}"
+                        if state == "installed":
+                            record.update(status="이미 설치됨", message="Windows Update에서 적용을 확인했습니다.")
+                        elif state == "result" and result.get("result") == 2:
+                            if result.get("reboot"):
+                                record.update(status="재부팅 필요", message="Windows Update 적용 후 재부팅이 필요합니다.")
+                            else:
+                                try:
+                                    verified = verify_driver_update(item)
+                                except BackendError:
+                                    verified = False
+                                record.update(status="성공" if verified else "설치 후 확인 필요",
+                                              message="Windows Update가 설치 성공을 보고했습니다." +
+                                              (" 적용 상태를 확인했습니다." if verified else " 다음 검사에서 적용 상태를 다시 확인하세요."))
+                        elif state == "changed":
+                            record.update(status="다시 검사 필요", message="Windows Update에서 대상 후보가 변경되었습니다.")
+                        elif state == "waiting":
+                            record.update(status="재부팅 후 확인 필요" if result.get("reboot") else "다른 설치 대기",
+                                          message="Windows Update의 기존 작업을 완료한 뒤 다시 시도하세요.")
+                        elif state == "interactive":
+                            record.update(status="Windows에서 확인 필요",
+                                          message="약관 또는 설치 화면 확인이 필요합니다. Windows 선택적 업데이트에서 적용하세요.")
+                        elif state == "firmware":
+                            record.update(status="Windows에서 확인 필요",
+                                          message="펌웨어는 Windows 또는 제조사 도구에서 대상 모델, 전원, 디스크 암호화 및 재부팅 조건을 확인한 뒤 적용하세요.")
+                        else:
+                            stage = "다운로드" if state == "download" else "적용"
+                            record.update(status="Windows에서 확인 필요", message=f"Windows Update {stage} 중단 ({record['code'] or '응답 없음'}). "
+                                          "Windows 선택적 업데이트에서 같은 항목을 확인하세요.")
+                    except Exception as exc:
+                        record.update(status="Windows에서 확인 필요", message=f"{exc}\nWindows 선택적 업데이트 또는 관리자 정책을 확인하세요.")
+                    self.store.history(record)
+                    self.store.write("active-install", {})
+                    records.append(record)
+                    if record["status"] in ("재부팅 필요", "재부팅 후 확인 필요", "다른 설치 대기"):
+                        break
+            except Exception as exc:
+                self.store.log.exception("Windows Update queue error")
+                self.events.put(("status", str(exc)))
+            finally:
+                self.events.put(("install_done", records))
+        threading.Thread(target=worker, daemon=True, name="windows-update").start()
 
     def driver_detail(self, tree, inv):
         selected = tree.selection()
@@ -625,7 +853,34 @@ class Application(tk.Tk):
                                 values=tuple(item.get(k) or "" for k in ["Version", "Publisher", "Kind"]))
         search.trace_add("write", render)
         render()
-        self.label(self.content, "목록에 있는 모든 프로그램의 업데이트를 지원하는 것은 아닙니다. Store 앱은 Microsoft Store에서도 확인하세요.", muted=True, wraplength=880).pack(anchor="w", pady=10)
+        panel = tk.Frame(self.content, bg=WHITE, padx=12, pady=8)
+        panel.pack(side="bottom", fill="x", pady=(8, 0), before=tree.master)
+        info = tk.StringVar(value="프로그램을 선택하면 용도, 업데이트 방법, 설치 위치가 표시됩니다.")
+        self.label(panel, "", textvariable=info, wraplength=860, bg=WHITE, justify="left").pack(fill="x")
+        route = ttk.Button(panel, text="공식 경로 열기", state="disabled")
+        route.pack(anchor="w", pady=(5, 0))
+        def inspect(_event=None):
+            selected = tree.selection()
+            if not selected:
+                return
+            item = programs[int(selected[0])]
+            name = item.get("Name") or ""
+            _, label, link = program_support(name)
+            candidate = [p for p in self.scan_state.get("updates", []) if same_product_name(name, p["name"])]
+            if item.get("Kind") == "Store / MSIX":
+                method, label, link = "Microsoft Store 라이브러리 또는 원래 배포처", "Microsoft Store 열기", "ms-windows-store://downloadsandupdates"
+            elif len(candidate) == 1:
+                method = f"{candidate[0]['source']} · {candidate[0]['current']} → {candidate[0]['latest']}"
+                if label:
+                    method += " · 대안 " + label
+            else:
+                method = label or "설치 출처 또는 프로그램 자체의 업데이트 메뉴 확인"
+            info.set(f"{name}  ·  {item.get('Publisher') or '게시자 미확인'}\n"
+                     f"{program_purpose(item)}\n업데이트  {method}\n"
+                     f"설치 폴더  {item.get('Location') or '등록된 경로 없음'}")
+            route.configure(text=label or "공식 경로 미확인", state="normal" if link else "disabled",
+                            command=lambda: os.startfile(link) if link.startswith("ms-") else webbrowser.open(link))
+        tree.bind("<<TreeviewSelect>>", inspect)
 
     def page_history(self):
         records = list(reversed(self.store.read("history", []) or []))
@@ -640,24 +895,63 @@ class Application(tk.Tk):
         details.configure(yscrollcommand=scrollbar.set)
         scrollbar.pack(side="right", fill="y")
         details.pack(fill="both", expand=True)
+        verify = ttk.Button(detail_frame, text="이 항목 설치 상태 재확인", state="disabled")
+        verify.pack(side="right", anchor="s", padx=10, pady=5, before=details)
+        alternative = ttk.Button(detail_frame, text="대체 업데이트 경로 열기", state="disabled")
+        alternative.pack(side="bottom", anchor="w", padx=10, pady=(0, 5), before=details)
         def select(event=None):
             ids = tree.selection()
             if not ids:
                 return
             item = records[int(ids[0])]
+            can_verify = item.get("id") and (item.get("latest") or item.get("source") == "Windows Update")
+            verify.configure(state="normal" if not self.demo and can_verify else "disabled",
+                             command=lambda: self.recheck_record(item))
+            _, caption, link = program_support(item.get("name"))
+            if item.get("source") == "Windows Update":
+                caption, link = "Windows 선택적 업데이트 열기", "ms-settings:windowsupdate-optionalupdates"
+            alternative.configure(text=caption or "대체 경로 미확인", state="normal" if link else "disabled",
+                                  command=lambda: os.startfile(link) if link.startswith("ms-") else webbrowser.open(link))
             details.configure(state="normal")
             details.delete("1.0", "end")
             details.insert("end", f"{item.get('name')}  ·  {item.get('id')}\n"
                            f"{item.get('current')} → {item.get('latest')}  /  결과: {item.get('status')}\n\n")
-            if item.get("status") == "실패":
+            if item.get("failure") or item.get("status") == "실패":
                 details.insert("end", failure_text(record_failure(item, self.store)))
             else:
                 details.insert("end", f"{item.get('message', '')}\n설치 후 버전: {item.get('after') or '확인되지 않음'}")
+            for attempt in item.get("attempts", []):
+                details.insert("end", f"\n{attempt['stage']} · {attempt['result']}")
             details.configure(state="disabled")
         tree.bind("<<TreeviewSelect>>", select)
         if records:
             tree.selection_set("0")
             select()
+
+    def recheck_record(self, item):
+        if self.busy or self.demo:
+            return
+        self.busy = True
+        self.set_busy_ui(True)
+        self.status_var.set(f"{item['name']} · 실제 설치 상태 확인 중")
+        def worker():
+            new_record = {**item, "time": now()}
+            try:
+                if item.get("source") == "Windows Update":
+                    verified = verify_driver_update(item)
+                else:
+                    after = self.winget.installed_version(item)
+                    new_record["after"] = after
+                    verified = same_version(after, item["latest"])
+                if verified:
+                    new_record.update(status="성공", message="다시 검사하여 대상 업데이트의 적용을 확인했습니다.")
+                    self.store.history(new_record)
+                message = ("대상 업데이트 적용을 확인했습니다." if verified else
+                           "대상 업데이트의 적용을 아직 확인하지 못했습니다. 재부팅 또는 업데이트 제공처를 확인하세요.")
+            except Exception as exc:
+                message = f"설치 상태 확인을 완료하지 못했습니다.\n{exc}"
+            self.events.put(("recheck_done", message))
+        threading.Thread(target=worker, daemon=True, name="verify-install").start()
 
     def installation_result_dialog(self, records, summary):
         dialog = tk.Toplevel(self)
@@ -677,12 +971,11 @@ class Application(tk.Tk):
         text.configure(yscrollcommand=scroll.set)
         scroll.pack(side="right", fill="y")
         text.pack(fill="both", expand=True)
-        failures = [r for r in records if r.get("status") == "실패"]
-        for record in failures:
-            detail = record_failure(record, self.store)
-            text.insert("end", f"{record['name']} · 실패\n{failure_text(detail)}\n\n" + "─" * 35 + "\n\n")
-        if not failures:
-            text.insert("end", "\n".join(f"{r['name']} · {r['status']}\n{r.get('message', '')}\n" for r in records))
+        for record in records:
+            detail = failure_text(record_failure(record, self.store)) if record.get("failure") or record["status"] == "실패" else record.get("message", "")
+            if record.get("attempts"):
+                detail += "\n" + "\n".join(f"{a['stage']} · {a['result']}" for a in record["attempts"])
+            text.insert("end", f"{record['name']} · {record['status']}\n{detail}\n\n")
         text.configure(state="disabled")
         ttk.Button(dialog, text="확인", style="Primary.TButton", command=dialog.destroy).grid(row=2, column=0, sticky="e", padx=20, pady=15)
 
@@ -718,6 +1011,8 @@ class Application(tk.Tk):
         buttons = tk.Frame(panel, bg=BG)
         buttons.pack(fill="x", pady=12)
         def save():
+            if self.installing:
+                return
             if self.demo:
                 messagebox.showinfo("미리보기", "미리보기에서는 자동 실행이나 실제 설정을 변경하지 않습니다.", parent=self)
                 return
@@ -738,11 +1033,44 @@ class Application(tk.Tk):
         ttk.Button(buttons, text="제외 목록 관리", command=self.manage_ignored).pack(side="left", padx=4)
         ttk.Button(buttons, text="완전히 종료", command=self.quit_app).pack(side="right")
         available = bool(self.tray and self.tray.available)
+        locations = tk.Frame(panel, bg=BG)
+        locations.pack(fill="x", pady=(2, 4))
+        ttk.Button(locations, text="데이터 폴더 열기", command=lambda: os.startfile(str(self.store.root))).pack(side="left")
+        ttk.Button(locations, text="데이터 위치 변경", command=self.change_data_location).pack(side="left", padx=5)
+        ttk.Button(locations, text="기본 위치로 복원",
+                   command=lambda: self.change_data_location(default_data_root())).pack(side="left")
+        self.label(panel, "데이터 위치  " + str(self.store.root), muted=True, wraplength=850).pack(anchor="w")
         text = f"트레이: {'실행 중' if available else '사용 불가 / 미리보기'}  ·  백그라운드 검사: {'켜짐' if self.settings['background'] else '꺼짐'}"
         self.label(panel, text, muted=True, pady=15).pack(anchor="w")
         old_startup = Path(os.environ.get("APPDATA", "")) / "Microsoft/Windows/Start Menu/Programs/Startup/PC_Update_Checker_Auto_Service.vbs"
         if old_startup.exists():
             self.label(panel, "기존 v0.5 자동 실행 항목이 남아 있습니다. 중복 검사를 피하려면 기존 프로그램에서 자동 실행을 해제하세요.", fg="#a15020", wraplength=870).pack(anchor="w")
+
+    def change_data_location(self, target=None):
+        if self.demo or self.busy:
+            messagebox.showinfo("데이터 위치", "검사와 설치가 끝난 일반 실행 모드에서 변경할 수 있습니다.", parent=self)
+            return
+        if target is None:
+            folder = filedialog.askdirectory(parent=self, title="데이터를 넣을 빈 폴더 선택")
+            if not folder:
+                return
+            target = Path(folder)
+        if Path(target).resolve() == self.store.root.resolve():
+            return
+        if not messagebox.askokcancel("데이터 위치 변경", f"{target}\n\n설정과 기록을 복사해 검증합니다. "
+                                      "기존 자료는 보관됩니다. 완료 후 앱을 다시 열어 새 위치를 사용하세요.", parent=self):
+            return
+        self.busy = self.installing = True
+        self.set_busy_ui(True)
+        self.status_var.set("데이터 복사 및 검증 중…")
+        def migrate():
+            try:
+                self.store.move_data(target)
+            except Exception as exc:
+                self.events.put(("location_done", str(exc)))
+            else:
+                self.events.put(("location_done", ""))
+        threading.Thread(target=migrate, daemon=True, name="move-data").start()
 
     def manage_ignored(self):
         dialog = tk.Toplevel(self)
@@ -840,23 +1168,28 @@ class Application(tk.Tk):
         self.status_var.set("PC 정보와 업데이트 목록을 검사하고 있습니다…")
         previous = dict(self.scan_state)
         def worker():
-            state = previous
+            state = dict(previous)
             state["time"] = now()
-            try:
-                state["inventory"] = inventory()
-                state["inventory_time"] = now()
-                state["inventory_error"] = ""
-            except Exception as exc:
-                self.store.log.exception("Inventory scan failed")
-                state["inventory_error"] = str(exc)
-            self.events.put(("status", "WinGet에서 업데이트 가능한 프로그램을 확인하고 있습니다…"))
-            try:
-                state["updates"] = self.winget.scan()
-                state["software_time"] = now()
-                state["software_error"] = ""
-            except Exception as exc:
-                self.store.log.exception("Software scan failed")
-                state["software_error"] = str(exc)
+            jobs = (("inventory", "inventory", "내 PC 장치·프로그램", inventory),
+                    ("software", "updates", "프로그램 및 HWiNFO 공식 배포", self.winget.scan_software),
+                    ("driver", "driver_updates", "Windows Update 장치", scan_driver_updates))
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                pending = {pool.submit(action): (stage, key, title, time.monotonic()) for stage, key, title, action in jobs}
+                for future in as_completed(pending):
+                    stage, key, title, started = pending[future]
+                    try:
+                        state[key] = future.result()
+                        if stage == "software":
+                            state["publisher_scan"] = True
+                            state["software_issues"] = list(self.winget.scan_issues)
+                        state[stage + "_time"] = now()
+                        state[stage + "_error"] = ""
+                    except Exception as exc:
+                        self.store.log.exception("%s scan failed", stage)
+                        state[stage + "_error"] = str(exc)
+                    elapsed = time.monotonic() - started
+                    self.store.log.info("%s scan took %.1f s", stage, elapsed)
+                    self.events.put(("scan_partial", (stage, dict(state), f"{title} 확인 · {elapsed:.1f}초")))
             try:
                 self.store.write("scan", state)
             except Exception as exc:
@@ -866,18 +1199,26 @@ class Application(tk.Tk):
         threading.Thread(target=worker, daemon=True, name="scan").start()
 
     def maybe_notify(self):
-        if self.scan_state.get("software_error") or not self.settings["notifications"]:
+        if not self.settings["notifications"]:
             return
-        fresh, tokens = notification_delta(self.scan_state.get("updates", []), self.settings)
-        if fresh and self.tray and self.tray.available:
-            names = ", ".join(p["name"] for p in fresh[:3])
-            sent = self.tray.notify(f"새 업데이트 {len(fresh)}개", names[:155] + "\n클릭해서 설치할 항목을 선택하세요.")
-            if sent:
-                self.settings = self.store.update_settings(notified=tokens)
-            else:
+        fresh, tokens = [], self.settings["notified"]
+        if not self.scan_state.get("software_error"):
+            fresh, tokens = notification_delta(self.scan_state.get("updates", []), self.settings)
+        drivers, driver_tokens = [], self.settings["driver_notified"]
+        if not self.scan_state.get("driver_error"):
+            rows = self.scan_state.get("driver_updates", [])
+            driver_tokens = [f"{item['id']}:{item['revision']}" for item in rows]
+            seen = set(self.settings["driver_notified"])
+            drivers = [item for item, token in zip(rows, driver_tokens) if token not in seen]
+        if fresh or drivers:
+            if not (self.tray and self.tray.available):
+                return
+            names = ", ".join(p["name"] for p in (fresh + drivers)[:3])
+            if not self.tray.notify(f"새 업데이트 · 앱 {len(fresh)} · 장치 {len(drivers)}", names[:150]):
                 self.store.log.warning("Notification request failed")
-        elif not fresh:
-            self.settings = self.store.update_settings(notified=tokens)
+                return
+        self.settings = self.store.update_settings(notified=tokens, driver_notified=driver_tokens,
+                                                   snoozed=active_snoozes(self.settings))
 
     def poll(self):
         if self.shutdown:
@@ -896,13 +1237,39 @@ class Application(tk.Tk):
                         scale = max(1, (max(icon.width(), icon.height()) + 23) // 24)
                         self.icon_images[key] = icon.subsample(scale, scale) if scale > 1 else icon
                         if self.current_page == "updates":
-                            self.refresh_selection()
+                            name, iid = key
+                            if iid and self.update_tree.exists(iid):
+                                self.update_tree.item(iid, image=self.program_image(name, iid, iid in self.selected))
                         elif self.current_page == "programs":
                             for iid, icon_key in self.program_icon_items.items():
                                 if icon_key == key and self.program_list_tree.exists(iid):
                                     self.program_list_tree.item(iid, image=self.program_image(*icon_key))
                     except tk.TclError:
                         self.store.log.exception("Could not display local program icon")
+                elif kind == "scan_partial":
+                    stage, state, message = data
+                    self.scan_state = state
+                    if (stage == "software" and self.current_page == "updates") or (
+                        stage in ("inventory", "driver") and self.current_page == "hardware"
+                    ) or (stage == "inventory" and self.current_page == "programs"):
+                        self.show_page(self.current_page)
+                    self.status_var.set(message + " · 나머지 검사 중")
+                elif kind == "location_done":
+                    self.busy = self.installing = False
+                    self.set_busy_ui(False)
+                    if data:
+                        messagebox.showerror("위치 변경 중단", data, parent=self)
+                    else:
+                        messagebox.showinfo("데이터 위치 변경 완료", "새 위치를 사용하도록 앱을 종료합니다. 다시 열면 복사한 기록이 표시됩니다.", parent=self)
+                        self.quit_app()
+                        return
+                elif kind == "recheck_done":
+                    self.busy = False
+                    self.set_busy_ui(False)
+                    if self.current_page == "history":
+                        self.show_page("history")
+                    self.status_var.set(data)
+                    messagebox.showinfo("설치 상태 재확인", data, parent=self)
                 elif kind == "scan_done":
                     self.scan_state = data
                     self.icon_requests.put(("::inventory::", (data.get("inventory") or {}).get("programs", [])))
@@ -914,8 +1281,9 @@ class Application(tk.Tk):
                     # Preserve settings drafts, dialogs, and history selections.
                     if self.current_page in ("updates", "hardware", "programs"):
                         self.show_page(self.current_page)
-                    self.status_var.set("검사 실패 항목이 있습니다. 업데이트 화면과 로그를 확인하세요." if data.get("software_error") or data.get("inventory_error")
-                                        else f"검사 완료 · 업데이트 후보 {len(data.get('updates', []))}개 · 자동 설치하지 않습니다.")
+                    incomplete = [name for key, name in (("software", "프로그램"), ("inventory", "PC 정보"), ("driver", "Windows Update")) if data.get(key + "_error")]
+                    self.status_var.set(f"검사 완료 · 앱 후보 {len(data.get('updates', []))}개 · 장치 후보 {len(data.get('driver_updates', []))}개" +
+                                        (" · 확인하지 못한 검사  " + ", ".join(incomplete) if incomplete else ""))
                     self.maybe_notify()
                 elif kind == "details":
                     widget, output = data
@@ -923,14 +1291,16 @@ class Application(tk.Tk):
                         widget.delete("1.0", "end")
                         widget.insert("end", output)
                         widget.configure(state="disabled")
+                elif kind == "progress":
+                    self.status_var.set(data)
                 elif kind == "install_start":
                     package_id, status = data
-                    self.results[package_id] = "설치 중"
+                    self.results[package_id] = "확인 중"
                     self.status_var.set(status)
                     self.refresh_selection()
                 elif kind == "install_result":
-                    self.results[data["id"]] = data["status"]
-                    self.selected.discard(data["id"])
+                    self.results[row_key(data)] = data["status"]
+                    self.selected.discard(row_key(data))
                     self.refresh_selection()
                 elif kind == "install_skipped":
                     self.results[data] = "중단됨 · 설치 안 함"
@@ -940,13 +1310,15 @@ class Application(tk.Tk):
                     self.set_busy_ui(False)
                     self.refresh_selection()
                     summary = " / ".join(f"{status} {sum(r['status'] == status for r in data)}개" for status in dict.fromkeys(r["status"] for r in data)) or "설치한 항목이 없습니다."
-                    self.status_var.set("설치 작업 종료 · " + summary + " · 설치 기록에서 확인하세요.")
+                    self.status_var.set("업데이트 작업 종료 · " + summary + " · 설치 기록에서 확인하세요.")
                     if self.settings["notifications"] and self.tray:
                         self.tray.notify("업데이트 작업 결과", summary)
-                    if self.current_page == "history":
-                        self.show_page("history")
+                    if self.current_page in ("history", "hardware"):
+                        self.show_page(self.current_page)
                     if self.state() != "withdrawn":
                         self.installation_result_dialog(data, summary)
+                    if any(r.get("category") in ("카탈로그", "배포 주소", "설치 상태") for r in data):
+                        self.start_scan()
                 elif kind == "tray":
                     if data == "show":
                         self.show_window()
@@ -1014,14 +1386,24 @@ def main():
             (root / "runtime-check.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
         return 0 if result["tray"] else 1
     temporary = tempfile.TemporaryDirectory(prefix="PCUpdateManager-preview-") if args.demo and not args.data_dir else None
-    store = Store(args.data_dir or (temporary.name if temporary else None))
+    try:
+        store = Store(args.data_dir or (temporary.name if temporary else None))
+    except (OSError, ValueError, KeyError) as exc:
+        ctypes.windll.user32.MessageBoxW(None, str(exc), APP_NAME, 0x10)
+        return 1
     instance = None
     try:
         if not args.demo:
             from native import SingleInstance
-            instance = SingleInstance()
+            instance = SingleInstance(VERSION)
             if instance.existing:
+                if not args.background and not instance.same_version:
+                    ctypes.windll.user32.MessageBoxW(None,
+                        f"이미 실행 중인 창을 열었습니다. 창 제목에서 버전을 확인하세요.\n"
+                        f"{VERSION}을 열려면 트레이 메뉴에서 기존 앱을 종료한 뒤 이 파일을 다시 여세요.",
+                        APP_NAME, 0x40)
                 return 0
+            store.log.info("%s %s · %s", APP_NAME, VERSION, sys.executable)
         app = Application(store, instance, args.background, args.demo, args.quit_after)
         app.mainloop()
         return 0

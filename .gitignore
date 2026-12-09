@@ -17,3 +17,5 @@ history.json
 active-install.json
 .env
 .env.*
+SHA256*.txt
+runtime-check.json

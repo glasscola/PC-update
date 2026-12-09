@@ -6,6 +6,7 @@ import tempfile
 import threading
 import unittest
 import zipfile
+from delivery import IntegrityError
 
 from core import (Store, Winget, BackendError, CommandResult, parse_table, display_width,
                   notification_delta, official_links, export_diagnostics, redact, NO_UPDATE,
@@ -21,6 +22,15 @@ def table(rows, korean=True, installed=False):
 
 
 PACKAGE = {"name": "반디집", "id": "Bandisoft.Bandizip", "current": "7.44", "latest": "7.47", "source": "winget"}
+RECIPE_TEXT = "Installer URL: https://example.com/setup.exe\nInstaller SHA256: " + "a" * 64
+
+
+def install_response(args, code):
+    if "show" in args:
+        return CommandResult(args, 0, RECIPE_TEXT)
+    if "list" in args:
+        return CommandResult(args, 0, table([[PACKAGE["name"], PACKAGE["id"], PACKAGE["current"]]], installed=True))
+    return CommandResult(args, code, "test installer")
 
 
 class BackendTests(unittest.TestCase):
@@ -33,6 +43,14 @@ class BackendTests(unittest.TestCase):
             h.close()
             self.store.log.removeHandler(h)
         self.temp.cleanup()
+
+    def backend(self, *args, **kwargs):
+        kwargs.setdefault("verify_delivery", lambda *a, **k: 1)
+        kwargs.setdefault("registry", lambda: [])
+        kwargs.setdefault("probe_delivery", lambda *a, **k: 1000)
+        kwargs.setdefault("sleep", lambda seconds: None)
+        kwargs.setdefault("free_space", lambda: 10**12)
+        return Winget(self.store, *args, **kwargs)
 
     def test_korean_columns_and_single_space_name(self):
         rows = parse_table(table([["반디집 버전 7.44", "Bandisoft.Bandizip", "7.44", "7.47"],
@@ -76,12 +94,12 @@ class BackendTests(unittest.TestCase):
         self.assertEqual(parse_table(output)[0]["current"], "1.0")
 
     def test_scan_failure_never_returns_empty_success(self):
-        backend = Winget(self.store, lambda *a, **k: CommandResult([], 5, "denied"), "winget.exe")
+        backend = self.backend(lambda *a, **k: CommandResult([], 5, "denied"), "winget.exe")
         with self.assertRaises(BackendError):
             backend.scan()
 
     def test_no_update_hresult(self):
-        backend = Winget(self.store, lambda *a, **k: CommandResult([], NO_UPDATE, "없음"), "winget.exe")
+        backend = self.backend(lambda *a, **k: CommandResult([], NO_UPDATE, "없음"), "winget.exe")
         self.assertEqual(backend.scan(), [])
 
     def test_notification_dedup_and_new_version(self):
@@ -101,11 +119,12 @@ class BackendTests(unittest.TestCase):
         commands = []
         def runner(args, **kwargs):
             commands.append(args)
-            output = table([["반디집", "Bandisoft.Bandizip", "7.47"]], installed=True) if "list" in args else "done"
+            version = PACKAGE["latest"] if any("upgrade" in a for a in commands) else PACKAGE["current"]
+            output = table([["반디집", "Bandisoft.Bandizip", version]], installed=True) if "list" in args else RECIPE_TEXT
             return CommandResult(args, 0, output)
-        record = Winget(self.store, runner, "winget.exe").install(PACKAGE)
+        record = self.backend(runner, "winget.exe").install(PACKAGE)
         self.assertEqual(record["status"], "성공")
-        command = commands[0]
+        command = next(args for args in commands if "upgrade" in args)
         for flag in ("--exact", "--version", "--log"):
             self.assertIn(flag, command)
         for forbidden in ("--all", "--force", "--ignore-security-hash", "--allow-reboot", "--include-unknown"):
@@ -113,28 +132,118 @@ class BackendTests(unittest.TestCase):
         self.assertEqual(command[command.index("--id") + 1], PACKAGE["id"])
         self.assertEqual(command[command.index("--version") + 1], PACKAGE["latest"])
 
+    def test_duplicate_installs_are_kept_as_separate_rows(self):
+        issues = []
+        rows = parse_table(table([["A", "Vendor.App", "1", "3"], ["A", "Vendor.App", "2", "3"],
+                                  ["B", "Vendor.Other", "1", "2"]]), issues=issues)
+        self.assertEqual([p["id"] for p in rows], ["Vendor.App", "Vendor.App", "Vendor.Other"])
+        self.assertEqual(issues, [])
+        self.assertEqual(len({p["key"] for p in rows}), 3)
+        self.assertEqual(rows[2]["key"], "Vendor.Other")
+        self.assertEqual(rows[0]["shared_id"], 2)
+
+    def test_missing_recipe_never_starts_upgrade(self):
+        actions = []
+        def runner(args, **kwargs):
+            actions.append(args[1])
+            if args[1] == "list":
+                return install_response(args, 0)
+            return CommandResult(args, 0, "no installer")
+        result = self.backend(runner, "winget.exe").install(PACKAGE)
+        self.assertEqual(actions, ["list", "show", "source", "show"])
+        self.assertEqual(result["status"], "설치 보류")
+
+    def test_verify_only_reads_file_and_never_upgrades(self):
+        calls = []
+        def runner(args, **kwargs):
+            calls.append(args[1])
+            return install_response(args, 0)
+        def verify(url, digest):
+            self.assertEqual(url, "https://example.com/setup.exe")
+            self.assertEqual(digest, "a" * 64)
+            return 123
+        result = self.backend(runner, "winget.exe", verify_delivery=verify).install(PACKAGE, verify_only=True)
+        self.assertEqual(calls, ["list", "show"])
+        self.assertEqual(result["status"], "파일 검증 완료")
+
+    def test_file_integrity_failure_holds_before_launch(self):
+        calls = []
+        def runner(args, **kwargs):
+            calls.append(args[1])
+            return install_response(args, 0)
+        def verify(*args):
+            raise IntegrityError("bad hash")
+        result = self.backend(runner, "winget.exe", verify_delivery=verify).install(PACKAGE, verify_only=True)
+        self.assertEqual(calls, ["list", "show"])
+        self.assertEqual(result["category"], "무결성")
+        self.assertEqual(self.store.read("blocked-files")["bandisoft.bandizip@7.47"]["sha256"], "a" * 64)
+
+    def test_conflict_detected_after_file_verification(self):
+        calls = []
+        def runner(args, **kwargs):
+            calls.append(args[1])
+            return install_response(args, 0)
+        result = self.backend(runner, "winget.exe", readiness=lambda: "MSI busy").install(PACKAGE)
+        self.assertEqual(calls, ["list", "show", "list"])
+        self.assertEqual(result["status"], "다른 설치 대기")
+
+    def test_copied_stale_offer_does_not_upgrade_changed_install(self):
+        def runner(args, **kwargs):
+            self.assertEqual(args[1], "list")
+            return CommandResult(args, 0, table([[PACKAGE["name"], PACKAGE["id"], "7.46"]], installed=True))
+        result = self.backend(runner, "winget.exe").install(PACKAGE)
+        self.assertEqual(result["category"], "설치 상태")
+
+    def test_endpoint_recovery_requires_changed_recipe(self):
+        for changed in (False, True):
+            actions = []
+            def runner(args, **kwargs):
+                actions.append(args[1])
+                if args[1] == "show":
+                    recipe = RECIPE_TEXT.replace("setup.exe", "new.exe") if changed and "source" in actions else RECIPE_TEXT
+                    return CommandResult(args, 0, recipe)
+                if args[1] == "upgrade":
+                    return CommandResult(args, 0 if actions.count("upgrade") == 2 else 0x80190193, "installer response")
+                return install_response(args, 0)
+            result = self.backend(runner, "winget.exe").install(PACKAGE)
+            self.assertEqual(actions.count("upgrade"), 2 if changed else 1)
+            self.assertTrue(all(a["result"] for a in result["attempts"]))
+
+    def test_incompatible_installer_is_held_without_download(self):
+        actions = []
+        def runner(args, **kwargs):
+            actions.append(args[1])
+            if args[1] == "show":
+                return CommandResult(args, 0x8A150010, "No applicable installer")
+            return install_response(args, 0)
+        result = self.backend(runner, "winget.exe").install(PACKAGE)
+        self.assertEqual(actions, ["list", "show"])
+        self.assertEqual(result["category"], "호환성")
+
     def test_success_without_verified_version_is_not_success(self):
         def runner(args, **kwargs):
-            return CommandResult(args, 0, table([["반디집", "Bandisoft.Bandizip", "7.44"]], installed=True))
-        record = Winget(self.store, runner, "winget.exe").install(PACKAGE)
+            return CommandResult(args, 0, RECIPE_TEXT if "show" in args else table([["반디집", "Bandisoft.Bandizip", "7.44"]], installed=True))
+        record = self.backend(runner, "winget.exe").install(PACKAGE)
         self.assertEqual(record["status"], "설치 후 확인 필요")
 
     def test_hash_failure_records_history(self):
-        record = Winget(self.store, lambda args, **k: CommandResult(args, 0x8A150011, "bad hash"), "winget.exe").install(PACKAGE)
-        self.assertEqual(record["status"], "실패")
+        record = self.backend(lambda args, **k: install_response(args, 0x8A150011), "winget.exe").install(PACKAGE)
+        # WinGet refused the file before running the installer: held, and the file is blocked.
+        self.assertEqual(record["status"], "설치 보류")
+        self.assertIn("bandisoft.bandizip@7.47", self.store.read("blocked-files"))
         self.assertIn("해시", record["message"])
         self.assertEqual(self.store.read("history")[0]["code"], "0x8A150011")
         self.assertEqual(self.store.read("active-install"), {})
 
     def test_reboot_results(self):
         for code in (3010, 0x8A150109):
-            record = Winget(self.store, lambda args, **k: CommandResult(args, code, "restart"), "winget.exe").install(PACKAGE)
+            record = self.backend(lambda args, **k: install_response(args, code), "winget.exe").install(PACKAGE)
             self.assertEqual(record["status"], "재부팅 필요")
 
     def test_invalid_package_never_executes(self):
         def runner(*a, **k):
             self.fail("Invalid package must not run")
-        backend = Winget(self.store, runner, "winget.exe")
+        backend = self.backend(runner, "winget.exe")
         for bad in ("x;calc", "--all", "A B", "A\nB"):
             with self.assertRaises(BackendError):
                 backend.install({**PACKAGE, "id": bad})
