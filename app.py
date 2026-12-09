@@ -123,21 +123,32 @@ class Application(tk.Tk):
         style.configure("TFrame", background=BG)
         style.configure("Card.TFrame", background=WHITE)
         style.configure("TLabel", background=BG, foreground=INK, font=("Malgun Gothic", 10))
-        style.configure("TButton", font=("Malgun Gothic", 10), padding=(13, 8), background=WHITE,
+        style.configure("TButton", font=("Malgun Gothic", 10), padding=(12, 7), background=WHITE,
                         foreground=INK, bordercolor=LINE, relief="flat")
+        style.configure("Tool.TButton", font=("Malgun Gothic", 9), padding=(10, 6))
         style.map("TButton", background=[("active", "#edf2ff")], foreground=[("disabled", "#9ca6b7")])
         style.configure("Primary.TButton", foreground=WHITE, background=BLUE, bordercolor=BLUE)
         style.map("Primary.TButton", background=[("active", "#1849c9"), ("disabled", "#a6b9ee")],
                   foreground=[("disabled", WHITE)])
         style.configure("Treeview", background=WHITE, fieldbackground=WHITE, foreground=INK,
-                        rowheight=35, borderwidth=0, font=("Malgun Gothic", 10))
+                        rowheight=32, borderwidth=0, font=("Malgun Gothic", 10))
         style.configure("Treeview.Heading", background="#edf1f8", foreground=MUTED,
                         font=("Malgun Gothic", 9, "bold"), padding=(8, 9), relief="flat")
         style.map("Treeview", background=[("selected", "#e4edff")], foreground=[("selected", INK)])
-        style.configure("TCheckbutton", background=BG, foreground=INK, padding=5)
-        style.configure("TCombobox", padding=7)
-        style.configure("TNotebook", background=BG, borderwidth=0)
-        style.configure("TNotebook.Tab", padding=(16, 9), font=("Malgun Gothic", 10))
+        style.configure("TCheckbutton", background=BG, foreground=INK, padding=(2, 4), font=("Malgun Gothic", 10),
+                        indicatorbackground=WHITE, indicatorforeground=BLUE, indicatormargin=(0, 0, 8, 0), indicatorsize=15)
+        style.map("TCheckbutton", background=[("active", BG)], indicatorbackground=[("selected", "#e4edff")])
+        style.configure("TCombobox", padding=(6, 3), fieldbackground=WHITE, background=WHITE, bordercolor=LINE, arrowcolor=INK)
+        style.map("TCombobox", fieldbackground=[("readonly", WHITE)], selectbackground=[("readonly", WHITE)],
+                  selectforeground=[("readonly", INK)])
+        style.configure("TNotebook", background=BG, borderwidth=0, tabmargins=(0, 0, 0, 0))
+        style.configure("TNotebook.Tab", padding=(14, 8), font=("Malgun Gothic", 10), background="#e6ebf4",
+                        foreground=MUTED, bordercolor=LINE, lightcolor="#e6ebf4")
+        style.map("TNotebook.Tab", background=[("selected", WHITE)], foreground=[("selected", INK)],
+                  lightcolor=[("selected", WHITE)], expand=[("selected", (0, 0, 0, 0))])
+        for orient in ("Vertical", "Horizontal"):
+            style.configure(f"{orient}.TScrollbar", background="#d9e0ec", troughcolor=WHITE, bordercolor=WHITE,
+                            arrowcolor=MUTED, lightcolor="#d9e0ec", darkcolor="#d9e0ec")
         style.configure("Horizontal.TProgressbar", background=BLUE, troughcolor=LINE, borderwidth=0)
         # These are flat lists. Remove the empty expand-arrow area before icons.
         style.layout("Treeview.Item", [("Treeitem.padding", {"sticky": "nswe", "children": [
@@ -201,7 +212,7 @@ class Application(tk.Tk):
         tree = self.tree(parent, headings, widths)
         tree.configure(show="tree headings")
         tree.heading("#0", text="선택 / 프로그램" if checkbox else "프로그램")
-        tree.column("#0", width=360, minwidth=200, stretch=True)
+        tree.column("#0", width=280, minwidth=200, stretch=True)
         for col in tree["columns"]:
             tree.column(col, stretch=False)
         return tree
@@ -239,11 +250,11 @@ class Application(tk.Tk):
         self.content.pack(fill="both", expand=True)
         footer = tk.Frame(self.main, bg=BG)
         footer.pack(side="bottom", fill="x", pady=(12, 0), before=self.content)
-        self.progress = ttk.Progressbar(footer, mode="indeterminate", length=100)
-        self.progress.pack(side="right", padx=(10, 0))
+        self.progress = ttk.Progressbar(footer, mode="indeterminate", length=120)
         self.status_var = tk.StringVar(value="미리보기 · 설치와 시스템 변경이 비활성화되어 있습니다." if self.demo else "준비됨 · 자동 설치하지 않습니다.")
-        tk.Label(footer, textvariable=self.status_var, anchor="w", bg=BG, fg=MUTED,
-                 font=("Malgun Gothic", 9), wraplength=720).pack(side="left", fill="x", expand=True)
+        self.status_label = tk.Label(footer, textvariable=self.status_var, anchor="w", bg=BG, fg=MUTED,
+                                     font=("Malgun Gothic", 9), wraplength=720)
+        self.status_label.pack(side="left", fill="x", expand=True)
 
     def tk_error(self, exc_type, value, tb):
         self.store.log.error("GUI error", exc_info=(exc_type, value, tb))
@@ -277,14 +288,14 @@ class Application(tk.Tk):
         tk.Label(frame, text=text, bg=frame.cget("bg"), fg="#9a351f" if error else "#244b99",
                  justify="left", anchor="w", wraplength=870, padx=14, pady=10).pack(fill="x")
 
-    def tree(self, parent, columns, widths, height=None):
+    def tree(self, parent, columns, widths, height=None, stretch=1):
         frame = tk.Frame(parent, bg=WHITE)
         frame.pack(fill="both", expand=True)
         tree = ttk.Treeview(frame, columns=list(range(len(columns))), show="headings", selectmode="extended",
                             height=height or 6)
         for index, (heading, width) in enumerate(zip(columns, widths)):
             tree.heading(str(index), text=heading)
-            tree.column(str(index), width=width, minwidth=45, stretch=index == 1)
+            tree.column(str(index), width=width, minwidth=45, stretch=index == stretch)
         vs = ttk.Scrollbar(frame, orient="vertical", command=tree.yview)
         hs = ttk.Scrollbar(frame, orient="horizontal", command=tree.xview)
         tree.configure(yscrollcommand=vs.set, xscrollcommand=hs.set)
@@ -294,6 +305,8 @@ class Application(tk.Tk):
         frame.rowconfigure(0, weight=1)
         frame.columnconfigure(0, weight=1)
         tree.tag_configure("ignored", foreground="#9b7380")
+        tree.tag_configure("skipped", foreground="#8a94a6")
+        tree.tag_configure("returned", foreground="#a15c00")
         tree.tag_configure("failure", foreground="#ac3e29")
         tree.tag_configure("success", foreground=GREEN)
         return tree
@@ -321,11 +334,14 @@ class Application(tk.Tk):
             self.label(card, note, muted=True, font=("Malgun Gothic", 8)).pack(anchor="w")
         tools = tk.Frame(self.content, bg=BG)
         tools.pack(fill="x", pady=(0, 9))
-        for title, command in [("전체 선택", lambda: self.select_all(True)), ("선택 해제", lambda: self.select_all(False)),
-                               ("선택 행 제외 / 해제", self.toggle_ignored), ("이번 버전 건너뛰기", self.toggle_skip),
-                               ("나중에 알림", self.snooze_selected), ("변경 내용 · 출처", self.show_details)]:
-            ttk.Button(tools, text=title, command=command).pack(side="left", padx=(0, 6))
-        self.update_tree = self.program_tree(self.content, ["구분", "현재 버전", "업데이트 버전", "상태"], [120, 125, 130, 165], checkbox=True)
+        for title, command in [("전체 선택", lambda: self.select_all(True)), ("선택 해제", lambda: self.select_all(False))]:
+            ttk.Button(tools, text=title, style="Tool.TButton", command=command).pack(side="left", padx=(0, 5))
+        tk.Frame(tools, bg=LINE, width=1).pack(side="left", fill="y", padx=8, pady=3)
+        for title, command in [("이번 버전 건너뛰기", self.toggle_skip), ("나중에 알림", self.snooze_selected),
+                               ("제외 / 해제", self.toggle_ignored)]:
+            ttk.Button(tools, text=title, style="Tool.TButton", command=command).pack(side="left", padx=(0, 5))
+        ttk.Button(tools, text="업데이트 정보", style="Tool.TButton", command=self.show_details).pack(side="right")
+        self.update_tree = self.program_tree(self.content, ["구분", "현재 버전", "새 버전", "상태"], [150, 110, 110, 165], checkbox=True)
         for p in updates:
             is_ignored = p["id"].casefold() in ignored
             default_status = "제조사 방식 필요" if p["id"].casefold() == "anaconda.miniconda3" else "후보 발견"
@@ -336,7 +352,8 @@ class Application(tk.Tk):
             self.update_tree.insert("", "end", iid=key, text=p["name"],
                                     image=self.program_image(p["name"], key, key in self.selected),
                                     values=(insight.product_kind(p)[0], p["current"], p["latest"], status),
-                                    tags=("ignored",) if is_ignored else ())
+                                    tags=("ignored",) if is_ignored else ("skipped",) if skipped_version(p, self.settings)
+                                    else ("returned",) if p.get("reappeared") else ())
         self.update_tree.bind("<Button-1>", self.toggle_click)
         self.update_tree.bind("<space>", self.toggle_focused)
         self.update_tree.bind("<Double-1>", lambda event: self.show_details() if not self.checkbox_hit(event) else None)
@@ -516,8 +533,8 @@ class Application(tk.Tk):
             return
         dialog = tk.Toplevel(self)
         dialog.title(package["name"] + " · 업데이트 정보")
-        dialog.geometry("900x720")
-        dialog.minsize(700, 560)
+        dialog.geometry(f"{min(1040, self.winfo_screenwidth() - 80)}x{min(820, max(600, self.winfo_screenheight() - 120))}")
+        dialog.minsize(720, 560)
         dialog.configure(bg=BG)
         self.label(dialog, package["name"], font=("Malgun Gothic", 15, "bold"), padx=22).pack(fill="x", pady=(18, 2))
         self.label(dialog, f"{package['current']}  →  {package['latest']}", muted=True, padx=22,
@@ -544,12 +561,12 @@ class Application(tk.Tk):
             tk.Label(summary, text=title, bg=WHITE, fg=MUTED, font=("Malgun Gothic", 9, "bold"), anchor="nw").grid(
                 row=index, column=0, sticky="nw", padx=(0, 16), pady=3)
             label = tk.Label(summary, text=value, bg=WHITE, fg=INK, font=("Malgun Gothic", 10), anchor="w",
-                             justify="left", wraplength=640)
+                             justify="left", wraplength=min(780, self.winfo_screenwidth() - 340))
             label.grid(row=index, column=1, sticky="ew", pady=3)
             if title == "무엇이 달라지나":
                 change_label = label
         actions = tk.Frame(dialog, bg=BG)
-        actions.pack(fill="x", padx=20, pady=(0, 6))
+        actions.pack(side="bottom", fill="x", padx=20, pady=(6, 16), before=summary)
         skipped = skipped_version(package, self.settings)
         def apply_now():
             dialog.destroy()
@@ -573,10 +590,14 @@ class Application(tk.Tk):
         _, link_label, url = program_support(package["name"])
         if url:
             ttk.Button(actions, text=link_label, command=lambda: webbrowser.open(url)).pack(side="right")
-        self.label(dialog, "공식 배포 정보 (WinGet)", muted=True, padx=22, font=("Malgun Gothic", 9, "bold")).pack(fill="x", pady=(8, 2))
+        source_row = tk.Frame(dialog, bg=BG)
+        source_row.pack(fill="x", padx=20, pady=(8, 2))
+        self.label(source_row, "공식 배포 정보 (WinGet)", muted=True, font=("Malgun Gothic", 9, "bold")).pack(side="left")
         text = self.textbox(dialog)
+        text.configure(height=6)
         text.insert("end", "공식 배포 정보 조회 중…")
-        ttk.Button(dialog, text="선택한 HTTPS 주소 열기", command=lambda: self.open_selected_url(text)).pack(pady=10)
+        ttk.Button(source_row, text="선택한 HTTPS 주소 열기", style="Tool.TButton",
+                   command=lambda: self.open_selected_url(text)).pack(side="right")
         def worker():
             try:
                 output = "미리보기에서는 배포 정보를 조회하지 않습니다." if self.demo else self.winget.details(package)
@@ -797,13 +818,16 @@ class Application(tk.Tk):
 
     def coverage_panel(self, parent, inv):
         """Which of the four support levels the app provides for each device."""
-        self.label(parent, "장치마다 이 앱이 어디까지 지원하는지 표시합니다. ✓ 지원 · – 해당 없음 또는 미지원",
-                   muted=True, pady=8).pack(fill="x")
+        self.label(parent, "✓ 지원  · – 해당 없음 또는 미지원     정보: 모델·버전 조회   후보: 업데이트 후보 확인   "
+                           "공식 도구: 제조사 경로 연결   검증: 적용 후 버전 재확인", muted=True, pady=8,
+                   font=("Malgun Gothic", 9), wraplength=900).pack(fill="x")
         links = official_links(inv)
         rows = insight.support_matrix(inv, self.scan_state.get("driver_updates", []), links,
                                       list(storage_support(inv.get("disks", []))))
-        tree = self.tree(parent, ["구분", "장치", "현재 버전"] + list(insight.LEVELS) + ["참고"],
-                         [95, 230, 120, 70, 70, 95, 90, 330])
+        tree = self.tree(parent, ["구분", "장치", "현재 버전", "정보", "후보", "공식 도구", "검증", "참고"],
+                         [140, 210, 100, 55, 55, 90, 55, 340], stretch=7)
+        for column in range(3, 7):
+            tree.column(str(column), anchor="center")
         for index, item in enumerate(rows):
             marks = ["✓" if item["levels"][level] else "–" for level in insight.LEVELS]
             tree.insert("", "end", iid=str(index), values=[item["category"], item["device"], item["version"], *marks, item["note"]])
@@ -984,19 +1008,19 @@ class Application(tk.Tk):
                 ("목표 버전 확인", ratio, f"설치 시도 {measured['attempted']}건 중 {measured['verified']}건 확인"),
                 ("잘못된 설치본 변경", f"{measured['wrong_installation']}건", "선택하지 않은 설치본이 바뀐 경우"),
                 ("직접 확인이 필요했던 일", f"{measured['manual_steps']}건", f"보류·실패·재시도 {measured['retries']}회 포함"),
-                ("설치 후 다시 나타남", f"{measured['returned_offers']}건", "현재 목록 기준 · 알림에서 제외")]:
-            card = tk.Frame(cards, bg=WHITE, padx=14, pady=11)
+                ("설치 후 다시 나타남", f"{measured['returned_offers']}건", "알림에서 제외한 항목")]:
+            card = tk.Frame(cards, bg=WHITE, padx=14, pady=8)
             card.pack(side="left", fill="both", expand=True, padx=(0, 8))
             self.label(card, title, muted=True, font=("Malgun Gothic", 9)).pack(anchor="w")
-            self.label(card, value, font=("Malgun Gothic", 16, "bold")).pack(anchor="w", pady=3)
+            self.label(card, value, font=("Malgun Gothic", 15, "bold")).pack(anchor="w", pady=1)
             self.label(card, note, muted=True, font=("Malgun Gothic", 8)).pack(anchor="w")
-        tree = self.tree(self.content, ["일시", "프로그램", "결과", "설치 후 버전"], [145, 310, 180, 180])
+        tree = self.tree(self.content, ["일시", "프로그램", "결과", "설치 후 버전"], [175, 300, 170, 170])
         for index, item in enumerate(records):
             tag = "failure" if item["status"] == "실패" else "success" if item["status"] == "성공" else ""
-            tree.insert("", "end", iid=str(index), values=(friendly_time(item.get("time")), item.get("name"), item.get("status"), item.get("after")), tags=(tag,))
+            tree.insert("", "end", iid=str(index), values=(friendly_time(item.get("time")), item.get("name"), item.get("status"), item.get("after") or "-"), tags=(tag,))
         detail_frame = tk.Frame(self.content, bg=WHITE)
         detail_frame.pack(side="bottom", fill="x", pady=(12, 0), before=tree.master)
-        details = tk.Text(detail_frame, height=10, relief="flat", bg=WHITE, fg=INK, font=("Malgun Gothic", 10), wrap="word", padx=12, pady=10)
+        details = tk.Text(detail_frame, height=6, relief="flat", bg=WHITE, fg=INK, font=("Malgun Gothic", 10), wrap="word", padx=12, pady=10)
         scrollbar = ttk.Scrollbar(detail_frame, command=details.yview)
         details.configure(yscrollcommand=scrollbar.set)
         scrollbar.pack(side="right", fill="y")
@@ -1021,7 +1045,7 @@ class Application(tk.Tk):
             details.configure(state="normal")
             details.delete("1.0", "end")
             details.insert("end", f"{item.get('name')}  ·  {item.get('id')}\n"
-                           f"{item.get('current')} → {item.get('latest')}  /  결과: {item.get('status')}\n\n")
+                           f"{item.get('current') or '이전 버전 미기록'} → {item.get('latest') or '-'}  /  결과: {item.get('status')}\n\n")
             if item.get("failure") or item.get("status") == "실패":
                 details.insert("end", failure_text(record_failure(item, self.store)))
             else:
@@ -1088,6 +1112,9 @@ class Application(tk.Tk):
     def page_settings(self):
         panel = tk.Frame(self.content, bg=BG)
         panel.pack(fill="both", expand=True)
+        # Packed first at the bottom so the save button stays visible on small screens.
+        buttons = tk.Frame(panel, bg=BG)
+        buttons.pack(side="bottom", fill="x", pady=(8, 0))
         try:
             from native import startup_value, startup_command
             registered = startup_value()
@@ -1105,18 +1132,16 @@ class Application(tk.Tk):
         for key, title, value, note in options:
             variable = tk.BooleanVar(value=value)
             variables[key] = variable
-            ttk.Checkbutton(panel, text=title, variable=variable).pack(anchor="w", pady=(7, 0))
-            self.label(panel, note, muted=True, font=("Malgun Gothic", 9), wraplength=860).pack(anchor="w", padx=28, pady=(0, 4))
+            ttk.Checkbutton(panel, text=title, variable=variable).pack(anchor="w", pady=(4, 0))
+            self.label(panel, note, muted=True, font=("Malgun Gothic", 9), wraplength=860).pack(anchor="w", padx=30, pady=(0, 2))
         if not current_path:
             self.label(panel, "자동 실행 경로가 현재 EXE와 다릅니다. 설정을 저장하면 현재 위치로 갱신합니다.", fg="#a15020").pack(anchor="w", padx=28)
         row = tk.Frame(panel, bg=BG)
-        row.pack(fill="x", pady=14)
+        row.pack(fill="x", pady=(8, 4))
         self.label(row, "자동 검사 주기").pack(side="left", padx=(5, 15))
         interval = tk.StringVar(value=str(self.settings["interval_minutes"]))
         ttk.Combobox(row, textvariable=interval, values=[30, 60, 180, 360, 720, 1440], width=10, state="readonly").pack(side="left")
         self.label(row, "분", muted=True).pack(side="left", padx=8)
-        buttons = tk.Frame(panel, bg=BG)
-        buttons.pack(fill="x", pady=12)
         def save():
             if self.installing:
                 return
@@ -1261,10 +1286,13 @@ class Application(tk.Tk):
     def set_busy_ui(self, busy):
         self.scan_button.configure(state="disabled" if busy or self.demo else "normal")
         if busy:
+            # Shown only while work runs, so an idle window never looks busy.
+            self.progress.pack(side="right", padx=(10, 0), before=self.status_label)
             self.progress.start(12)
         else:
             self.progress.stop()
             self.progress["value"] = 0
+            self.progress.pack_forget()
 
     def start_scan(self, automatic=False):
         if self.busy or self.demo or self.shutdown:
