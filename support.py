@@ -31,8 +31,10 @@ PROGRAMS = (
 
 
 def program_support(name):
+    # Match a keyword at a word start anywhere: real names carry a vendor prefix
+    # ('NVIDIA CUDA Toolkit 13.4', 'Eclipse Temurin JDK ...').
     lower = str(name).casefold()
-    return next((entry[1:] for entry in PROGRAMS if lower.startswith(entry[0])), ("", "", ""))
+    return next((entry[1:] for entry in PROGRAMS if re.search(r"(?<!\w)" + re.escape(entry[0]), lower)), ("", "", ""))
 
 
 def storage_support(disks):

@@ -19,6 +19,8 @@ import zipfile
 import hwinfo
 import delivery
 import installs
+import insight
+import support
 import update_policy as policy
 from datetime import datetime
 from dataclasses import asdict, dataclass
@@ -1033,9 +1035,17 @@ class Winget:
         record["product_code"] = target[0]["product_code"]
         flags = installs.narrowing_flags(target[0], [m[0] for m in matched])
         if flags is None:
-            return hold(f"같은 ID의 설치본 {len(rows)}개({listing})가 같은 아키텍처와 설치 범위에 있어, WinGet 명령으로 "
-                        f"선택한 설치본({installs.describe(target[0])})만 지정할 수 없습니다. 다른 설치본이 바뀔 수 있어 보류했습니다. "
-                        "제조사 설치기에서 병행 설치 또는 갱신 방식을 확인하세요.")
+            _, link_title, link = support.program_support(package.get("name"))
+            impact = insight.environment_impact(package["id"])
+            action = (f"{link_title}({link})에서 새 버전을 기존 버전 옆에 설치할 수 있습니다." if link
+                      else "제조사 설치기에서 병행 설치 또는 갱신 방식을 확인하세요.")
+            message = (f"같은 ID의 설치본 {len(rows)}개({listing})가 같은 아키텍처와 설치 범위에 있어, WinGet 명령으로 "
+                       f"선택한 설치본({installs.describe(target[0])})만 지정할 수 없습니다. 다른 설치본이 바뀔 수 있어 보류했습니다. "
+                       + action)
+            hold(message + ("\n" + "\n".join(impact) if impact else ""))
+            record["failure"] = {"reason": message, "action": action, "stage": "설치본 구분",
+                                 "evidence": "\n".join(impact), "code": None}
+            return None
         return flags
 
     def read_registry(self):
@@ -1356,6 +1366,8 @@ def diagnostic_files(store):
         if cause:
             counts[cause] = counts.get(cause, 0) + 1
     files["recovery-summary.json"] = json.dumps(counts, ensure_ascii=False, indent=2)
+    files["metrics.json"] = json.dumps(insight.metrics(store.read("history", []), scan.get("updates", [])),
+                                       ensure_ascii=False, indent=2)
     root = store.root / "logs"
     recent = [p for p in root.rglob("*") if p.is_file() and p.suffix.lower() in (".txt", ".log")]
     for path in sorted(recent, key=lambda p: p.stat().st_mtime, reverse=True)[:12]:

@@ -533,6 +533,9 @@ class Application(tk.Tk):
                 ("무엇이 달라지나", "공식 배포 정보를 조회하고 있습니다…")]
         if package.get("shared_id"):
             rows.insert(2, ("대상 설치본", f"같은 ID의 설치본 {package['shared_id']}개 중 이 설치본만 갱신합니다."))
+        impact = insight.environment_impact(package["id"])
+        if impact:
+            rows.append(("영향 받는 환경", "\n".join(impact)))
         if package.get("reappear_reason"):
             rows.append(("설치 후 다시 표시됨", f"{friendly_time(package.get('reappeared'))} 설치 성공 기록 · {package['reappear_reason']}"))
         change_label = None
@@ -723,9 +726,12 @@ class Application(tk.Tk):
         changes = insight.recent_driver_changes(self.store)
         if changes:
             last = changes[-1]
-            self.banner(f"그래픽 드라이버 변경 감지 · {last['device']}  {last['before']} → {last['after']} · "
-                        f"{friendly_time(last['time'])} · {last['by']}\n문제가 생기면 장치 관리자 > 디스플레이 어댑터 > "
-                        "속성 > 드라이버 탭에서 '드라이버 롤백'으로 이전 버전으로 돌아갈 수 있습니다.")
+            kind = last.get("kind", "그래픽 드라이버")
+            rollback = ("\n문제가 생기면 장치 관리자 > 디스플레이 어댑터 > 속성 > 드라이버 탭에서 '드라이버 롤백'으로 "
+                        "이전 버전으로 돌아갈 수 있습니다." if kind == "그래픽 드라이버" else "")
+            more = f" (최근 30일 변경 {len(changes)}건)" if len(changes) > 1 else ""
+            self.banner(f"{kind} 변경 감지 · {last['device']}  {last['before']} → {last['after']} · "
+                        f"{friendly_time(last['time'])} · {last['by']}{more}{rollback}")
         notebook = ttk.Notebook(self.content)
         notebook.pack(fill="both", expand=True)
         windows = tk.Frame(notebook, bg=BG)
@@ -738,6 +744,9 @@ class Application(tk.Tk):
         notebook.add(drivers, text="설치된 드라이버")
         notebook.add(devices, text="전체 장치")
         notebook.add(support, text="공식 업데이트 도구")
+        coverage = tk.Frame(notebook, bg=BG)
+        notebook.add(coverage, text="지원 범위")
+        self.coverage_panel(coverage, inv)
         self.windows_update_panel(windows)
         notebook.select(self.hardware_tab)
         def remember_tab(event):
@@ -782,6 +791,21 @@ class Application(tk.Tk):
         ttk.Button(row, text="선택한 공식 페이지 열기", command=open_link).pack(side="left")
         ttk.Button(row, text="Windows Update 열기", command=lambda: os.startfile("ms-settings:windowsupdate")).pack(side="left", padx=8)
         self.label(support, "공식 도구에서 버전과 지원 모델을 확인하세요. 변경한 뒤 전체 검사를 실행하면 현재 버전을 다시 읽습니다.", muted=True, wraplength=870).pack(side="bottom", anchor="w", pady=(0, 10), before=linktree.master)
+
+    def coverage_panel(self, parent, inv):
+        """Which of the four support levels the app provides for each device."""
+        self.label(parent, "장치마다 이 앱이 어디까지 지원하는지 표시합니다. ✓ 지원 · – 해당 없음 또는 미지원",
+                   muted=True, pady=8).pack(fill="x")
+        links = official_links(inv)
+        rows = insight.support_matrix(inv, self.scan_state.get("driver_updates", []), links,
+                                      list(storage_support(inv.get("disks", []))))
+        tree = self.tree(parent, ["구분", "장치", "현재 버전"] + list(insight.LEVELS) + ["참고"],
+                         [95, 230, 120, 70, 70, 95, 90, 330])
+        for index, item in enumerate(rows):
+            marks = ["✓" if item["levels"][level] else "–" for level in insight.LEVELS]
+            tree.insert("", "end", iid=str(index), values=[item["category"], item["device"], item["version"], *marks, item["note"]])
+        if not rows:
+            self.label(parent, "PC 정보를 검사하면 장치별 지원 범위가 표시됩니다.", muted=True, pady=10).pack(fill="x")
 
     def windows_update_panel(self, parent):
         rows = self.scan_state.get("driver_updates", [])
@@ -949,6 +973,20 @@ class Application(tk.Tk):
 
     def page_history(self):
         records = list(reversed(self.store.read("history", []) or []))
+        measured = insight.metrics(records, self.scan_state.get("updates", []))
+        ratio = "기록 없음" if measured["verified_ratio"] is None else f"{measured['verified_ratio'] * 100:.0f}%"
+        cards = tk.Frame(self.content, bg=BG)
+        cards.pack(fill="x", pady=(0, 12))
+        for title, value, note in [
+                ("목표 버전 확인", ratio, f"설치 시도 {measured['attempted']}건 중 {measured['verified']}건 확인"),
+                ("잘못된 설치본 변경", f"{measured['wrong_installation']}건", "선택하지 않은 설치본이 바뀐 경우"),
+                ("직접 확인이 필요했던 일", f"{measured['manual_steps']}건", f"보류·실패·재시도 {measured['retries']}회 포함"),
+                ("설치 후 다시 나타남", f"{measured['returned_offers']}건", "현재 목록 기준 · 알림에서 제외")]:
+            card = tk.Frame(cards, bg=WHITE, padx=14, pady=11)
+            card.pack(side="left", fill="both", expand=True, padx=(0, 8))
+            self.label(card, title, muted=True, font=("Malgun Gothic", 9)).pack(anchor="w")
+            self.label(card, value, font=("Malgun Gothic", 16, "bold")).pack(anchor="w", pady=3)
+            self.label(card, note, muted=True, font=("Malgun Gothic", 8)).pack(anchor="w")
         tree = self.tree(self.content, ["일시", "프로그램", "결과", "설치 후 버전"], [145, 310, 180, 180])
         for index, item in enumerate(records):
             tag = "failure" if item["status"] == "실패" else "success" if item["status"] == "성공" else ""

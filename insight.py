@@ -3,6 +3,8 @@
 Pure functions over scan rows and stored JSON. No network or system changes.
 """
 from datetime import datetime
+import os
+from pathlib import Path
 import re
 
 import hwinfo
@@ -107,25 +109,47 @@ def gpu_versions(inventory):
             for g in (inventory or {}).get("gpus", []) if g.get("Name") and g.get("DriverVersion")}
 
 
+def tracked_versions(inventory):
+    """{(kind, device): version} for parts whose updates change a version Windows reports."""
+    inventory = inventory or {}
+    result = {("그래픽 드라이버", name): version for name, version in gpu_versions(inventory).items()}
+    for bios in inventory.get("bios", []):
+        version = str(bios.get("SMBIOSBIOSVersion") or "").strip()
+        if version:
+            result[("BIOS", str(bios.get("Manufacturer") or "BIOS").strip())] = version
+    for disk in inventory.get("disks", []):
+        model, firmware = str(disk.get("Model") or "").strip(), str(disk.get("FirmwareRevision") or "").strip()
+        if model and firmware:
+            result[("저장장치 펌웨어", f"{model} #{disk.get('Index', '')}".rstrip(" #"))] = firmware
+    return result
+
+
 def track_driver_changes(store, inventory, history=None, at=None):
-    """Record graphics driver versions per scan and note changes this app did not make."""
-    current = gpu_versions(inventory)
+    """Record driver/firmware versions per scan and note changes, with who made them."""
+    current = tracked_versions(inventory)
     if not current:
         return []
     at = at or datetime.now().astimezone().isoformat(timespec="seconds")
     saved = store.read("driver-versions", {}) or {}
-    previous = saved.get("versions", {}) if isinstance(saved, dict) else {}
-    changes = list(saved.get("changes", [])) if isinstance(saved, dict) else []
-    applied = [r for r in (history or []) if isinstance(r, dict) and r.get("source") == "Windows Update"
-               and r.get("status") == "성공" and str(r.get("time", "")) >= str(saved.get("time", ""))]
-    for name, version in current.items():
-        before = previous.get(name)
+    if not isinstance(saved, dict):
+        saved = {}
+    previous = saved.get("versions", {})
+    changes = list(saved.get("changes", []))
+    since = saved.get("time", "")
+    applied = [str(r.get("name") or "").casefold() for r in (history or [])
+               if isinstance(r, dict) and r.get("source") == "Windows Update" and r.get("status") == "성공"
+               and str(r.get("time", "")) >= since and str(r.get("name") or "").strip()]
+    stored = {}
+    for (kind, device), version in current.items():
+        key = kind + " · " + device
+        stored[key] = version
+        before = previous.get(key, previous.get(device))  # v6 stored GPU names without a kind
         if before and before != version:
-            by_app = any(name.casefold() in str(r.get("name", "")).casefold() or
-                         str(r.get("name", "")).casefold() in name.casefold() for r in applied)
-            changes.append({"device": name, "before": before, "after": version, "time": at,
+            lower = device.casefold()
+            by_app = any(lower in name or name in lower for name in applied)
+            changes.append({"kind": kind, "device": device, "before": before, "after": version, "time": at,
                             "by": "이 앱에서 적용" if by_app else "Windows Update 또는 다른 도구"})
-    store.write("driver-versions", {"versions": current, "time": at, "changes": changes[-50:]})
+    store.write("driver-versions", {"versions": stored, "time": at, "changes": changes[-50:]})
     return changes[-50:]
 
 
@@ -143,3 +167,96 @@ def recent_driver_changes(store, days=30, at=None):
         if (at - when).days <= days:
             result.append(change)
     return result
+
+
+def environment_impact(package_id, environ=None, home=None):
+    """What a side-by-side developer package touches on this PC, in plain lines."""
+    environ = os.environ if environ is None else environ
+    home = Path.home() if home is None else Path(home)
+    lower = str(package_id).casefold()
+    lines = []
+    if lower.startswith("nvidia.cuda"):
+        current = environ.get("CUDA_PATH", "")
+        versions = sorted(key[len("CUDA_PATH_V"):].replace("_", ".") for key in environ
+                          if key.upper().startswith("CUDA_PATH_V"))
+        if current:
+            lines.append(f"CUDA_PATH(기본으로 쓰는 CUDA): {current}")
+        if versions:
+            lines.append("설치되어 등록된 CUDA: " + ", ".join(versions))
+        lines.append("새 버전은 기존 버전 옆에 따로 설치되며, CUDA_PATH가 새 버전으로 바뀔 수 있습니다. "
+                     "기존 프로젝트가 특정 버전을 쓰면 설치 후 CUDA_PATH를 확인하세요.")
+    if lower.startswith(("nvidia.cuda", "anaconda.", "python.python")):
+        environments = home / ".conda" / "environments.txt"
+        try:
+            names = [line.strip() for line in environments.read_text(encoding="utf-8", errors="replace").splitlines() if line.strip()]
+        except OSError:
+            names = []
+        if names:
+            shown = ", ".join(Path(n).name or n for n in names[:6]) + (" 외" if len(names) > 6 else "")
+            lines.append(f"Conda 환경 {len(names)}개: {shown}. 각 환경의 패키지는 이 업데이트로 바뀌지 않습니다.")
+    return lines
+
+
+LEVELS = ("정보 조회", "후보 확인", "공식 도구 연결", "적용 후 검증")
+
+
+def support_matrix(inventory, driver_updates=(), links=(), storage_links=()):
+    """Per device, which of the four support levels this app provides, and why not."""
+    inventory = inventory or {}
+    offered = " ".join(str(d.get("name", "")) for d in driver_updates).casefold()
+    linked = {str(l.get("device", "")).casefold() for l in list(links) + list(storage_links)}
+    rows = []
+
+    def row(category, device, version, candidate, tool, verify, note=""):
+        rows.append({"category": category, "device": device, "version": version or "확인 불가",
+                     "levels": {"정보 조회": True, "후보 확인": candidate, "공식 도구 연결": tool, "적용 후 검증": verify},
+                     "note": note})
+
+    for gpu in inventory.get("gpus", []):
+        name = str(gpu.get("Name") or "GPU")
+        vendor = (name.casefold().split() or [""])[0]
+        # A Windows Update driver offer that names the GPU or its vendor is a candidate for it.
+        candidate = bool(vendor) and (name.casefold() in offered or vendor in offered)
+        row("그래픽", name, gpu.get("DriverVersion"), candidate, name.casefold() in linked, True,
+            "검사마다 드라이버 버전을 비교해 변경을 알립니다.")
+    for bios in inventory.get("bios", []):
+        # PC/board makers' support pages are among the official links when the maker is known.
+        row("BIOS", str(bios.get("Manufacturer") or "BIOS"), bios.get("SMBIOSBIOSVersion"), False, bool(links), True,
+            "BIOS는 제조사 도구에서 적용합니다. 재부팅 후 다음 검사에서 버전을 다시 읽어 확인합니다.")
+    for board in inventory.get("board", []):
+        row("메인보드·칩셋", " ".join(str(board.get(k) or "") for k in ("Manufacturer", "Product")).strip() or "메인보드",
+            board.get("Version"), "chipset" in offered or "칩셋" in offered, bool(links), False,
+            "칩셋 드라이버는 Windows Update 후보가 있을 때만 확인합니다.")
+    for disk in inventory.get("disks", []):
+        model = str(disk.get("Model") or "저장장치")
+        usb = "usb" in str(disk.get("InterfaceType") or "").casefold()
+        row("저장장치", model, disk.get("FirmwareRevision"), False, model.casefold() in linked and not usb, not usb,
+            "USB 연결로 펌웨어 확인 제한" if usb else "펌웨어는 제조사 도구에서 적용하고, 다음 검사에서 버전을 비교합니다.")
+    others = [d for d in driver_updates if not any(g.get("Name") and str(g["Name"]).casefold() in str(d.get("name", "")).casefold()
+                                                     for g in inventory.get("gpus", []))]
+    if others:
+        row("기타 장치", f"Windows Update 장치 후보 {len(others)}개", "", True, False, True,
+            "장치 ID와 리비전으로 대조하고 적용 후 다시 확인합니다.")
+    return rows
+
+
+def metrics(history, updates=()):
+    """The four outcome measures, from local install history only."""
+    records = [r for r in (history or []) if isinstance(r, dict)]
+    installs = [r for r in records if r.get("status") not in ("파일 검증 완료", "이미 설치됨", "다른 설치 대기", None)]
+    wrong = sum(1 for r in records if r.get("category") == "설치본 구분" and r.get("status") == "설치 후 확인 필요")
+    verified = sum(1 for r in installs if r.get("status") == "성공")
+    manual = sum(1 for r in installs if r.get("status") in ("제조사 방식 필요", "설치 보류", "실패", "설치 후 확인 필요"))
+    attempts = {}
+    for r in installs:
+        token = f"{r.get('key') or r.get('id')}@{r.get('latest')}"
+        attempts[token] = attempts.get(token, 0) + 1
+    retries = sum(count - 1 for count in attempts.values() if count > 1)
+    returned = sum(1 for u in updates if u.get("reappeared"))
+    return {
+        "wrong_installation": wrong,
+        "verified_ratio": round(verified / len(installs), 3) if installs else None,
+        "verified": verified, "attempted": len(installs),
+        "manual_steps": manual + retries, "retries": retries,
+        "returned_offers": returned,
+    }
