@@ -104,16 +104,43 @@ class MultipleInstallTests(unittest.TestCase):
         self.assertEqual(record["status"], "설치 보류")
         self.assertIsNone(fake.upgrade())
 
-    def test_single_installation_needs_no_registry(self):
+    def test_single_installation_needs_no_narrowing(self):
         rows = [["App", "Vendor.App", "1"]]
         fake = FakeWinget(rows, [["App", "Vendor.App", "2"]])
         def registry():
-            raise AssertionError("registry should not be read")
+            raise OSError("registry unavailable")
         package = {"name": "App", "id": "Vendor.App", "current": "1", "latest": "2", "source": "winget"}
         record = Winget(self.store, fake, "winget.exe", verify_delivery=lambda *a, **k: 1, registry=registry,
                         probe_delivery=lambda *a, **k: 1000, free_space=lambda: 10**12).install(package)
         self.assertEqual(record["status"], "성공")
         self.assertNotIn("--architecture", fake.upgrade())
+        self.assertNotIn("--scope", fake.upgrade())
+
+    def location_install(self, after_location):
+        fake = FakeWinget([["App", "Vendor.App", "1"]], [["App", "Vendor.App", "2"]])
+        state = {"registry": [dict(entry("App", "1", code="{APP}"), location="C:\\Tools\\App\\")]}
+        def registry():
+            return state["registry"]
+        def runner(args, **kwargs):
+            result = fake(args, **kwargs)
+            if "upgrade" in args:
+                state["registry"] = [dict(entry("App", "2", code="{APP}"), location=after_location)]
+            return result
+        package = {"name": "App", "id": "Vendor.App", "current": "1", "latest": "2", "source": "winget"}
+        return Winget(self.store, runner, "winget.exe", verify_delivery=lambda *a, **k: 1, registry=registry,
+                      probe_delivery=lambda *a, **k: 1000, free_space=lambda: 10**12).install(package)
+
+    def test_unchanged_location_is_quiet(self):
+        record = self.location_install("c:\\tools\\app")
+        self.assertEqual(record["status"], "성공")
+        self.assertNotIn("설치 위치", record["message"])
+        self.assertEqual(record["location_before"], "C:\\Tools\\App\\")
+
+    def test_moved_location_is_reported(self):
+        record = self.location_install("C:\\Program Files\\App")
+        self.assertEqual(record["status"], "성공")
+        self.assertIn("설치 위치가 바뀌었습니다", record["message"])
+        self.assertEqual(record["location_after"], "C:\\Program Files\\App")
 
     def test_keys_are_stable_across_scans_and_notify_separately(self):
         rows = [[POT32, POT_ID, "250909", "251022"], [POT64, POT_ID, "250909", "251022"]]

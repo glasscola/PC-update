@@ -150,6 +150,22 @@ def set_startup(enabled):
                 pass
 
 
+def user_busy():
+    """True while a full-screen app, game or presentation is in front.
+
+    Uses the shell's own notification state, the same signal Windows uses to
+    hold back its notifications (QUNS_BUSY, QUNS_RUNNING_D3D_FULL_SCREEN,
+    QUNS_PRESENTATION_MODE).
+    """
+    state = C.c_int(0)
+    try:
+        if s.SHQueryUserNotificationState(C.byref(state)) != 0:
+            return False
+    except (AttributeError, OSError):
+        return False
+    return state.value in (2, 3, 4)
+
+
 class Tray:
     MESSAGE = 0x8000 + 23
 
@@ -181,7 +197,9 @@ class Tray:
                 try:
                     if message == self.MESSAGE:
                         event = lp & 0xFFFF
-                        if event in (0x202, 0x203, 0x400, 0x401, 0x405):
+                        if event == 0x405:  # NIN_BALLOONUSERCLICK: open the announced items
+                            self.callback("balloon")
+                        elif event in (0x202, 0x203, 0x400, 0x401):
                             self.callback("show")
                         elif event in (0x205, 0x7B):
                             menu = u.CreatePopupMenu()

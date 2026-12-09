@@ -1,5 +1,7 @@
 # PC Update Manager
 
+[v6 바로 판단하는 알림과 업데이트 정보](docs/변경사항-v6.md)
+
 [v5 표시 언어와 대기 표시](docs/변경사항-v5.md)
 
 [v4 다운로드 복구와 알림 정리](docs/변경사항-v4.md)

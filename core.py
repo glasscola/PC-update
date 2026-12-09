@@ -27,7 +27,7 @@ from version import VERSION
 APP_NAME = "PC Update Manager"
 DEFAULTS = {"background": True, "notifications": True, "interval_minutes": 360,
             "close_to_tray": True, "check_on_launch": True, "ignored": [], "notified": [], "driver_notified": [],
-            "skipped": {}, "snoozed": {}}
+            "skipped": {}, "snoozed": {}, "defer_while_busy": True}
 NO_UPDATE = 0x8A15002B
 REBOOT_FINISH = {3010, 0x8A150109}
 REBOOT_BLOCKED = {1641, 0x8A15010A, 0x8A15010B}
@@ -107,7 +107,7 @@ class Store:
         saved = self.read("settings", {})
         if isinstance(saved, dict):
             result.update({k: v for k, v in saved.items() if k in DEFAULTS})
-        for key in ("background", "notifications", "close_to_tray", "check_on_launch"):
+        for key in ("background", "notifications", "close_to_tray", "check_on_launch", "defer_while_busy"):
             if not isinstance(result[key], bool):
                 result[key] = DEFAULTS[key]
         try:
@@ -1038,6 +1038,41 @@ class Winget:
                         "제조사 설치기에서 병행 설치 또는 갱신 방식을 확인하세요.")
         return flags
 
+    def read_registry(self):
+        try:
+            return self.registry()
+        except OSError:
+            return []
+
+    def remember_location(self, package, before, record):
+        """Keep where a single installation lives, to notice an update that moved it."""
+        matched = installs.match({"name": package.get("name"), "current": before}, self.read_registry(), same_version)
+        if len(matched) != 1:
+            return
+        record["installation"] = installs.describe(matched[0])
+        record["product_code"] = matched[0]["product_code"]
+        if matched[0]["location"]:
+            record["location_before"] = matched[0]["location"]
+
+    def location_change(self, package, record):
+        """A short warning when the installation folder changed during the update, else ''."""
+        before = record.get("location_before")
+        if not before:
+            return ""
+        entries = self.read_registry()
+        same_code = [e for e in entries if e["product_code"] == record.get("product_code")]
+        candidates = same_code or [e for e in entries if installs.same_name(package.get("name"), e["name"])
+                                   and same_version(e["version"], package["latest"])]
+        if len(candidates) != 1 or not candidates[0]["location"]:
+            return ""
+        after = candidates[0]["location"]
+        record["location_after"] = after
+        def normal(path):
+            return path.replace("/", "\\").rstrip("\\").casefold()
+        if normal(after) == normal(before):
+            return ""
+        return f"설치 위치가 바뀌었습니다: {before} → {after}. 설치 옵션이 기본값으로 돌아갔는지 확인하세요."
+
     def siblings_changed(self, record, rows):
         """Installations the user did not select that disappeared or changed version."""
         present = {(r["name"], r["current"]) for r in rows}
@@ -1078,6 +1113,8 @@ class Winget:
                 if flags is None:
                     return record
                 args = args + flags
+            elif not direct and not verify_only:
+                self.remember_location(package, before, record)
             if not direct and (not before or not same_version(before, package.get("current", ""))):
                 record.update(status="설치 보류", category="설치 상태",
                               message="설치된 버전이 검사 당시와 다르거나 확인되지 않았습니다. 전체 검사로 대상을 다시 확인하세요.")
@@ -1156,6 +1193,9 @@ class Winget:
                 elif same_version(record["after"], package["latest"]):
                     record.update(status="성공", message=(record["route"] + " · " if record.get("route") else "") +
                                   "선택한 버전의 설치를 확인했습니다.")
+                    moved = self.location_change(package, record)
+                    if moved:
+                        record["message"] += " " + moved
                 elif package["id"].casefold() == "logitech.optionsplus" and numeric_newer(record["after"], package["latest"]):
                     record.update(status="성공", message="Logi 자체 설치기가 선택 버전보다 새 버전을 설치했습니다. 적용 버전을 확인했습니다.")
                 else:

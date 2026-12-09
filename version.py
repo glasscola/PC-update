@@ -2,5 +2,5 @@
 
 build.ps1 reads this file.
 """
-MAJOR = 5
+MAJOR = 6
 VERSION = f"v{MAJOR}"
