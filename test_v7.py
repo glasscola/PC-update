@@ -58,6 +58,13 @@ class SupportMatrixTests(unittest.TestCase):
         self.assertEqual(usb["note"], "USB 연결로 펌웨어 확인 제한")
         self.assertIn("BIOS", {r["category"] for r in rows})
 
+    def test_uas_usb_drive_reported_as_scsi(self):
+        inventory = {"disks": [{"Index": 5, "Model": "Seagate BUP Slim BK SCSI Disk Device", "InterfaceType": "SCSI", "FirmwareRevision": "0108"}],
+                     "physicalDisks": [{"DeviceId": "5", "FriendlyName": "Seagate BUP Slim BK", "BusType": "USB"}]}
+        row = insight.support_matrix(inventory)[0]
+        self.assertEqual(row["note"], "USB 연결로 펌웨어 확인 제한")
+        self.assertFalse(row["levels"]["적용 후 검증"])
+
     def test_empty_inventory(self):
         self.assertEqual(insight.support_matrix({}), [])
 

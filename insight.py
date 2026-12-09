@@ -227,9 +227,11 @@ def support_matrix(inventory, driver_updates=(), links=(), storage_links=()):
         row("메인보드·칩셋", " ".join(str(board.get(k) or "") for k in ("Manufacturer", "Product")).strip() or "메인보드",
             board.get("Version"), "chipset" in offered or "칩셋" in offered, bool(links), False,
             "칩셋 드라이버는 Windows Update 후보가 있을 때만 확인합니다.")
+    # Storage Spaces' BusType is exact; Win32 InterfaceType reports UAS USB drives as 'SCSI'.
+    bus = {str(d.get("DeviceId")): str(d.get("BusType") or "").casefold() for d in inventory.get("physicalDisks", [])}
     for disk in inventory.get("disks", []):
         model = str(disk.get("Model") or "저장장치")
-        usb = "usb" in str(disk.get("InterfaceType") or "").casefold()
+        usb = "usb" in str(disk.get("InterfaceType") or "").casefold() or bus.get(str(disk.get("Index"))) == "usb"
         row("저장장치", model, disk.get("FirmwareRevision"), False, model.casefold() in linked and not usb, not usb,
             "USB 연결로 펌웨어 확인 제한" if usb else "펌웨어는 제조사 도구에서 적용하고, 다음 검사에서 버전을 비교합니다.")
     others = [d for d in driver_updates if not any(g.get("Name") and str(g["Name"]).casefold() in str(d.get("name", "")).casefold()
